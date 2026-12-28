@@ -1,0 +1,142 @@
+Index: kwin-6.6.7/src/backends/drm/drm_pipeline.cpp
+===================================================================
+--- kwin-6.6.7.orig/src/backends/drm/drm_pipeline.cpp
++++ kwin-6.6.7/src/backends/drm/drm_pipeline.cpp
+@@ -227,6 +227,23 @@ DrmPipeline::Error DrmPipeline::prepareA
+     return Error::None;
+ }
+ 
++static const bool s_allowSdrBt1886Overlay = environmentVariableBoolValue("KWIN_DRM_ALLOW_SDR_BT1886_OVERLAY").value_or(false);
++
++static std::optional<DrmPlane::ColorEncoding> yuvCoefficientsToDrmEncoding(YUVMatrixCoefficients coefficients)
++{
++    switch (coefficients) {
++    case YUVMatrixCoefficients::BT601:
++        return DrmPlane::ColorEncoding::BT601_YCbCr;
++    case YUVMatrixCoefficients::BT709:
++        return DrmPlane::ColorEncoding::BT709_YCbCr;
++    case YUVMatrixCoefficients::BT2020:
++        return DrmPlane::ColorEncoding::BT2020_YCbCr;
++    case YUVMatrixCoefficients::Identity:
++        return std::nullopt;
++    }
++    Q_UNREACHABLE();
++}
++
+ DrmPipeline::Error DrmPipeline::prepareAtomicPlane(DrmAtomicCommit *commit, DrmPlane *plane, DrmPipelineLayer *layer, const std::shared_ptr<OutputFrame> &frame)
+ {
+     if (!layer->isEnabled()) {
+@@ -269,8 +286,59 @@ DrmPipeline::Error DrmPipeline::prepareA
+         commit->addProperty(plane->zpos, layer->zpos());
+     }
+ 
++    const auto &srcColor = layer->colorDescription();
++    const auto drmYuvEncoding = yuvCoefficientsToDrmEncoding(srcColor->yuvCoefficients());
++    const DrmPlane::ColorRange range = srcColor->range() == EncodingRange::Full
++        ? DrmPlane::ColorRange::Full_YCbCr
++        : DrmPlane::ColorRange::Limited_YCbCr;
++
++    if (plane->colorPipeline.isValid() && drmYuvEncoding.has_value()) {
++        // color pipelines don't support the color encoding and color range properties yet
++        return Error::InvalidArguments;
++    }
++
++    const bool hwLimitedYuv = !plane->colorPipeline.isValid()
++        && drmYuvEncoding.has_value()
++        && srcColor->range() == EncodingRange::Limited
++        && plane->colorEncoding.isValid()
++        && plane->colorEncoding.hasEnum(*drmYuvEncoding)
++        && plane->colorRange.isValid()
++        && plane->colorRange.hasEnum(DrmPlane::ColorRange::Limited_YCbCr);
++
++    bool effectiveIdentity = layer->colorPipeline().isIdentity();
++    if (!effectiveIdentity && !plane->colorPipeline.isValid() && m_output && m_output->layerBlendingColor()) {
++        const auto &dstColor = m_output->layerBlendingColor();
++        const EncodingRange effectiveRange = hwLimitedYuv ? EncodingRange::Full : srcColor->range();
++
++        const bool allowBt1886Approx = s_allowSdrBt1886Overlay
++            && !m_pending.hdr
++            && !m_pending.wcg
++            && srcColor->transferFunction().type == TransferFunction::BT1886
++            && dstColor->transferFunction().type == TransferFunction::gamma22
++            && srcColor->containerColorimetry() == Colorimetry::BT709
++            && srcColor->masteringColorimetry() == Colorimetry::BT709
++            && isFuzzyIdentity(dstColor->containerColorimetry().fromXYZ() * Colorimetry::BT709.toXYZ())
++            && dstColor->sdrColorimetry() == Colorimetry::BT709
++            && (!srcColor->maxHdrLuminance().has_value() || *srcColor->maxHdrLuminance() <= srcColor->referenceLuminance() * 1.01)
++            && srcColor->transferFunction().maxLuminance <= srcColor->referenceLuminance() * 1.01
++            && srcColor->transferFunction().minLuminance >= 0.0
++            && srcColor->transferFunction().minLuminance < srcColor->transferFunction().maxLuminance;
++
++        if (hwLimitedYuv || allowBt1886Approx) {
++            std::shared_ptr<ColorDescription> effectiveFrom = srcColor;
++            if (allowBt1886Approx) {
++                const TransferFunction approxTf(TransferFunction::gamma22,
++                                                srcColor->transferFunction().minLuminance,
++                                                srcColor->transferFunction().maxLuminance);
++                effectiveFrom = effectiveFrom->withTransferFunction(approxTf);
++            }
++            effectiveFrom = effectiveFrom->withYuvCoefficients(srcColor->yuvCoefficients(), effectiveRange);
++            effectiveIdentity = ColorPipeline::create(effectiveFrom, dstColor, layer->renderIntent()).isIdentity();
++        }
++    }
++
+     const auto colorPipelines = plane->colorPipelines();
+-    if (layer->colorPipeline().isIdentity()) {
++    if (effectiveIdentity) {
+         if (plane->colorPipeline.isValid()) {
+             commit->addProperty(plane->colorPipeline, 0);
+         }
+@@ -285,17 +353,8 @@ DrmPipeline::Error DrmPipeline::prepareA
+         commit->addProperty(plane->colorPipeline, (*it)->id());
+     }
+ 
+-    if (plane->colorPipeline.isValid() && layer->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity) {
+-        // color pipelines don't support the color encoding and color range properties yet
+-        return Error::InvalidArguments;
+-    }
+-    DrmPlane::ColorRange range = DrmPlane::ColorRange::Limited_YCbCr;
+-    if (layer->colorDescription()->range() == EncodingRange::Full) {
+-        range = DrmPlane::ColorRange::Full_YCbCr;
+-    }
+-    switch (layer->colorDescription()->yuvCoefficients()) {
+-    case YUVMatrixCoefficients::Identity:
+-        if (layer->colorDescription()->range() == EncodingRange::Limited) {
++    if (!drmYuvEncoding.has_value()) {
++        if (srcColor->range() == EncodingRange::Limited) {
+             return Error::InvalidArguments;
+         }
+         // Workaround for the proprietary NVIDIA driver, which defaults to
+@@ -305,28 +364,13 @@ DrmPipeline::Error DrmPipeline::prepareA
+         if (gpu()->isNVidia() && plane->colorRange.isValid()) {
+             commit->addEnum(plane->colorRange, DrmPlane::ColorRange::Full_YCbCr);
+         }
+-        break;
+-    case YUVMatrixCoefficients::BT601:
+-        if (!plane->colorEncoding.isValid() || !plane->colorRange.isValid()) {
+-            return Error::InvalidArguments;
+-        }
+-        commit->addEnum(plane->colorEncoding, DrmPlane::ColorEncoding::BT601_YCbCr);
+-        commit->addEnum(plane->colorRange, range);
+-        break;
+-    case YUVMatrixCoefficients::BT709:
+-        if (!plane->colorEncoding.isValid() || !plane->colorRange.isValid()) {
+-            return Error::InvalidArguments;
+-        }
+-        commit->addEnum(plane->colorEncoding, DrmPlane::ColorEncoding::BT709_YCbCr);
+-        commit->addEnum(plane->colorRange, range);
+-        break;
+-    case YUVMatrixCoefficients::BT2020:
+-        if (!plane->colorEncoding.isValid() || !plane->colorRange.isValid()) {
++    } else {
++        if (!plane->colorEncoding.isValid() || !plane->colorEncoding.hasEnum(*drmYuvEncoding)
++            || !plane->colorRange.isValid() || !plane->colorRange.hasEnum(range)) {
+             return Error::InvalidArguments;
+         }
+-        commit->addEnum(plane->colorEncoding, DrmPlane::ColorEncoding::BT2020_YCbCr);
++        commit->addEnum(plane->colorEncoding, *drmYuvEncoding);
+         commit->addEnum(plane->colorRange, range);
+-        break;
+     }
+     return Error::None;
+ }
