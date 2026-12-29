@@ -1,0 +1,55 @@
+Description: Allow subpixel sourceRect in PreferEfficiency mode and even-align YUV source rects
+ Under fractional display scaling (e.g. 266.67%), browsers such as Firefox
+ emit wp_viewport.set_source() rectangles with subpixel fractional widths
+ (e.g. 1919.17578125x1080.0 for a 1920x1080 NV12 video). KWin rejects any
+ non-integer sourceRect() unconditionally in EglGbmLayer::importScanoutBuffer(),
+ blocking windowed hardware underlay zero-copy. Furthermore, Qualcomm msm_dpu
+ rejects odd YUV 4:2:0 source coordinates/dimensions with -EINVAL in
+ dpu_plane_atomic_check_pipe().
+ .
+ Gate the strict integer sourceRect() rejection on PreferAccuracy (matching
+ the existing colorPipeline gate) and round YUV plane source rectangles to
+ even coordinates/dimensions clamped to the buffer bounds.
+Author: Crisping2536 <Crisping2536@proton.me>
+
+Index: kwin-6.6.7/src/backends/drm/drm_egl_layer.cpp
+===================================================================
+--- kwin-6.6.7.orig/src/backends/drm/drm_egl_layer.cpp
++++ kwin-6.6.7/src/backends/drm/drm_egl_layer.cpp
+@@ -113,7 +113,8 @@
+     // kernel documentation says that
+     // "Devices that don’t support subpixel plane coordinates can ignore the fractional part."
+     // so we need to make sure that doesn't cause a difference vs the composited result
+-    if (sourceRect() != sourceRect().toRect()) {
++    if (sourceRect() != sourceRect().toRect()
++        && drmOutput()->colorPowerTradeoff() == BackendOutput::ColorPowerTradeoff::PreferAccuracy) {
+         return false;
+     }
+     if (offloadTransform() != OutputTransform::Kind::Normal && (!m_plane || !m_plane->supportsTransformation(offloadTransform()))) {
+Index: kwin-6.6.7/src/backends/drm/drm_pipeline.cpp
+===================================================================
+--- kwin-6.6.7.orig/src/backends/drm/drm_pipeline.cpp
++++ kwin-6.6.7/src/backends/drm/drm_pipeline.cpp
+@@ -270,7 +270,21 @@
+     }
+     commit->addProperty(plane->crtcId, m_pending.crtc->id());
+     commit->addBuffer(plane, fb, frame);
+-    plane->set(commit, layer->sourceRect().toRect(), layer->targetRect());
++    Rect srcRect = layer->sourceRect().toRect();
++    if (layer->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity && fb->buffer()) {
++        const QSize bufSize = fb->buffer()->size();
++        const int maxW = bufSize.width() & ~1;
++        const int maxH = bufSize.height() & ~1;
++        if (maxW >= 2 && maxH >= 2) {
++            const RectF srcF = layer->sourceRect();
++            const int x = std::clamp(static_cast<int>(std::llround(srcF.x() / 2.0)) * 2, 0, maxW - 2);
++            const int y = std::clamp(static_cast<int>(std::llround(srcF.y() / 2.0)) * 2, 0, maxH - 2);
++            const int w = std::clamp(static_cast<int>(std::llround(srcF.width() / 2.0)) * 2, 2, maxW - x);
++            const int h = std::clamp(static_cast<int>(std::llround(srcF.height() / 2.0)) * 2, 2, maxH - y);
++            srcRect = Rect(x, y, w, h);
++        }
++    }
++    plane->set(commit, srcRect, layer->targetRect());
+     if (plane->vmHotspotX.isValid() && plane->vmHotspotY.isValid()) {
+         commit->addProperty(plane->vmHotspotX, std::round(layer->hotspot().x()));
+         commit->addProperty(plane->vmHotspotY, std::round(layer->hotspot().y()));

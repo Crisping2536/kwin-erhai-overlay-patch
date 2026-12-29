@@ -1,0 +1,29 @@
+Description: Give mutable-zpos primary DRM planes headroom for hardware underlays
+ On DRM drivers with mutable zpos ranges (such as Qualcomm msm_dpu where
+ primary and overlay planes all expose mutable zpos in [0, 255]), the primary
+ plane boots with zpos=0. DrmPipelineLayer::determineZpos() adopts that boot
+ value (0) and KWin never raises primaryView->layer()->zpos(), causing
+ maxUnderlayCount (layer->minZpos() < primaryZpos) to evaluate to 0 and
+ disabling hardware underlays for windowed or UI-overlaid video surfaces.
+ .
+ Place mutable-zpos primary planes in the middle of their [min, max] range so
+ both overlays (above primary) and underlays (below primary) can be assigned.
+Author: Crisping2536 <Crisping2536@proton.me>
+
+Index: kwin-6.6.7/src/backends/drm/drm_layer.cpp
+===================================================================
+--- kwin-6.6.7.orig/src/backends/drm/drm_layer.cpp
++++ kwin-6.6.7/src/backends/drm/drm_layer.cpp
+@@ -51,6 +51,12 @@ static OutputLayerType planeToLayerType(
+ static int determineZpos(DrmPlane *plane)
+ {
+     if (plane->zpos.isValid()) {
++        if (!plane->zpos.isImmutable()
++            && plane->type.enumValue() == DrmPlane::TypeIndex::Primary
++            && plane->zpos.maxValue() > plane->zpos.minValue()) {
++            const uint64_t mid = plane->zpos.minValue() + (plane->zpos.maxValue() - plane->zpos.minValue()) / 2;
++            return static_cast<int>(std::max<uint64_t>(plane->zpos.minValue() + 1, mid));
++        }
+         return plane->zpos.value();
+     } else {
+         switch (plane->type.enumValue()) {
