@@ -25,6 +25,10 @@ Minimal KWin `6.6.7` quilt patch series for OnePlus Pad 2 Pro (`erhai` / SM8750,
    - Implicit `clean_span` video cadence classifier (`23.976/24p -> 48 Hz`, `25p -> 50 Hz` with `24.49 Hz` boundary and 30 s anti-lock, `30p -> 30 Hz`, `50p -> 50 Hz`, `60p -> 60 Hz`) plus `wp_content_frame_rate_v1` reserved entry point.
    - `PROBE_BOOST` (`2.5 s` `desiredMode` re-sampling on gap `> 500 ms`, buffer resize, dominant surface swap, or `multiCommitStreak >= 2` for gapless `30p -> 60p` auto-next-episode).
    - Zero-wakeup `IDLE` (`30 Hz`, all `QTimer` stopped), `org.freedesktop.UPower.PowerProfiles` (`performance` lock), VRR/DPMS/lease yield, and `drrStatus()` D-Bus JSON observability on `/SeamlessModeTest`.
+7. `patches/0009-drm-seamless-drr-state-signal.patch` (`src/backends/drm/drm_backend.{h,cpp}`, `src/backends/drm/drm_seamless_drr.{h,cpp}`):
+   - Emits a generic, panel-agnostic D-Bus state-transition signal `drrStateChanged(s outputName, a{sv} state)` on `/SeamlessModeTest` (`org.kde.KWin.SeamlessModeTest`, registered with `ExportScriptableSlots | ExportScriptableSignals` only when `KWIN_DRM_SEAMLESS_MODE_SWITCH=1` or `KWIN_DRM_SEAMLESS_DRR=1`).
+   - Strictly deduplicated per output via `LastEmittedScene` (`dpmsOn`, `sessionActive`, `reason`, `hasDominantVideo`, `powerProfile`) — zero per-frame traffic and zero wakeups in static `IDLE`.
+   - Tracks `Session::activeChanged` (`sessionActive`) across VT switches, emits a clean `REMOVED` (`dpmsOn=false`, `hasDominantVideo=false`) signal on `removeOutput()` / `QObject::destroyed`, and adds `dpmsOn`, `sessionActive`, and `hasDominantVideo` to `drrStatus()` JSON for cold-start/reconnect sync.
 
 ## Runtime Configuration (`+erhai5` Production)
 
@@ -54,3 +58,11 @@ When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto
 | `30p` + `cabc=video` | — | — | `1.719 ± 0.335 W` | `-0.998 W (-36.7%)` | — | `30.00 Hz` / `575 MHz` / `PWM2DIG=1897` |
 
   *\*Within `±0.29 W` battery-gauge noise; KWin DRR delivers judder-free `48 Hz` (2:2 pulldown), drops MDP clock from `575 -> 417 MHz`, and cuts `qnm_mdp` `avg_bw` by `20%` (`2.72 -> 2.17 GB/s`).*
+
+- **Generic DRR State Signal (`+erhai6`, `v6.6.7-erhai6`)**:
+  - Verified live on `pad-linux` (`kwin-wayland` `4:6.6.7-0ubuntu0.1+erhai6`, kernel `7.4.0-rc2-erhai-daily-261231+`, `erhai-auto-dfps` `cabc_only=1` untouched):
+    - `gdbus introspect` confirms `drrStateChanged(s outputName, a{sv} state)` signal and `drrStatus()` method on `/SeamlessModeTest`.
+    - 15 s static `IDLE` (`29999 mHz`, `timerActive=false`) emitted **0 spurious signals** (`0` wakeups).
+    - `uinput` typing (`TYPING`), pointer (`INPUT_MAX`), and idle return (`IDLE`) emitted exact discrete transitions (`hasDominantVideo=false`).
+    - Firefox `23.976p` NV12 playback (`plane[70]`, `48068 mHz`) emitted `VIDEO_MATCH` + `hasDominantVideo=true`, held `hasDominantVideo=true` across UI hover (`INPUT_MAX`), and returned `IDLE` + `hasDominantVideo=false` on close (11 discrete transitions across ~16 s, zero per-frame spam).
+    - `tuned-adm` `erhai-performance` -> `PROFILE_LOCK` (`powerProfile="performance"`, `119996 mHz`) -> `erhai-balanced` -> `IDLE` (`powerProfile="balanced"`, `29999 mHz`); DPMS off/on emitted `dpmsOn=false (DISABLED)` -> `dpmsOn=true`; `0` new `dmesg` display/audio errors and `0/0` `intf` underruns.

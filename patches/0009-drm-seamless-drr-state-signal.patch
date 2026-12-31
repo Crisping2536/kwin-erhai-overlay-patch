@@ -1,0 +1,374 @@
+diff -ruN kwin-orig/src/backends/drm/drm_backend.cpp kwin-new/src/backends/drm/drm_backend.cpp
+--- a/src/backends/drm/drm_backend.cpp	2026-12-31 20:10:04.062271041 +0000
++++ b/src/backends/drm/drm_backend.cpp	2026-12-31 20:14:08.174831886 +0000
+@@ -180,6 +180,11 @@
+     }
+     if (DrmOutput::isSeamlessDrrEnabled() && !m_seamlessDrrController) {
+         m_seamlessDrrController = std::make_unique<DrmSeamlessDrrController>();
++        if (m_session) {
++            m_seamlessDrrController->setSessionActive(m_session->isActive());
++            connect(m_session, &Session::activeChanged,
++                    m_seamlessDrrController.get(), &DrmSeamlessDrrController::setSessionActive);
++        }
+         for (const auto &gpu : m_gpus) {
+             const auto gpuOutputs = gpu->drmOutputs();
+             for (DrmOutput *out : gpuOutputs) {
+@@ -513,9 +518,13 @@
+     : QObject(nullptr)
+     , m_backend(backend)
+ {
++    if (DrmSeamlessDrrController *ctrl = m_backend->seamlessDrrController()) {
++        connect(ctrl, &DrmSeamlessDrrController::outputStateChanged,
++                this, &DrmSeamlessModeTestInterface::drrStateChanged);
++    }
+     if (!QDBusConnection::sessionBus().registerObject(QStringLiteral("/SeamlessModeTest"),
+                                                       this,
+-                                                      QDBusConnection::ExportScriptableSlots)) {
++                                                      QDBusConnection::ExportScriptableSlots | QDBusConnection::ExportScriptableSignals)) {
+         qCWarning(KWIN_DRM) << "Failed to register /SeamlessModeTest D-Bus object";
+     }
+ }
+diff -ruN kwin-orig/src/backends/drm/drm_backend.h kwin-new/src/backends/drm/drm_backend.h
+--- a/src/backends/drm/drm_backend.h	2026-12-31 20:10:04.062271041 +0000
++++ b/src/backends/drm/drm_backend.h	2026-12-31 20:14:08.170831886 +0000
+@@ -13,6 +13,7 @@
+ #include <QPointer>
+ #include <QSize>
+ #include <QSocketNotifier>
++#include <QVariantMap>
+ 
+ #include <memory>
+ #include <sys/types.h>
+@@ -115,6 +116,9 @@
+     Q_SCRIPTABLE bool setModeHz(uint mHz);
+     Q_SCRIPTABLE bool setOutputModeHz(const QString &outputName, uint mHz);
+ 
++Q_SIGNALS:
++    Q_SCRIPTABLE void drrStateChanged(const QString &outputName, const QVariantMap &state);
++
+ private:
+     DrmBackend *const m_backend;
+ };
+diff -ruN kwin-orig/src/backends/drm/drm_seamless_drr.cpp kwin-new/src/backends/drm/drm_seamless_drr.cpp
+--- a/src/backends/drm/drm_seamless_drr.cpp	2026-12-31 20:10:04.062271041 +0000
++++ b/src/backends/drm/drm_seamless_drr.cpp	2026-12-31 20:16:45.102813724 +0000
+@@ -25,6 +25,7 @@
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QMetaObject>
++#include <QPointer>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -387,6 +388,7 @@
+     }
+     auto st = std::make_unique<OutputState>();
+     st->output = output;
++    st->outputName = output->name();
+     st->evalTimer = std::make_unique<QTimer>(nullptr);
+     st->evalTimer->setSingleShot(true);
+     st->evalTimer->setTimerType(Qt::PreciseTimer);
+@@ -401,13 +403,7 @@
+ 
+     output->setSeamlessDrrController(this);
+     connect(output, &QObject::destroyed, this, [this, output]() {
+-        const auto it = m_outputs.find(output);
+-        if (it != m_outputs.end()) {
+-            if (it->second && it->second->evalTimer) {
+-                it->second->evalTimer->stop();
+-            }
+-            m_outputs.erase(it);
+-        }
++        eraseOutputAndEmitRemoved(output);
+     });
+     connect(output, &BackendOutput::enabledChanged, this, [this, output]() {
+         onOutputStateChanged(output);
+@@ -434,13 +430,7 @@
+     }
+     output->setSeamlessDrrController(nullptr);
+     output->disconnect(this);
+-    const auto it = m_outputs.find(output);
+-    if (it != m_outputs.end()) {
+-        if (it->second && it->second->evalTimer) {
+-            it->second->evalTimer->stop();
+-        }
+-        m_outputs.erase(it);
+-    }
++    eraseOutputAndEmitRemoved(output);
+ }
+ 
+ void DrmSeamlessDrrController::onOutputStateChanged(DrmOutput *output)
+@@ -503,6 +493,43 @@
+     evaluateOutput(st, nowNs);
+ }
+ 
++void DrmSeamlessDrrController::setSessionActive(bool active)
++{
++    if (m_sessionActive == active) {
++        return;
++    }
++    m_sessionActive = active;
++
++    // Snapshot tracked outputs before emitting signals or evaluating to guard against re-entrant map mutation.
++    std::vector<QPointer<DrmOutput>> outputs;
++    outputs.reserve(m_outputs.size());
++    for (const auto &[output, stPtr] : m_outputs) {
++        if (output && stPtr) {
++            outputs.emplace_back(output);
++        }
++    }
++
++    const int64_t nowNs = monotonicNowNs();
++    for (const QPointer<DrmOutput> &outPtr : outputs) {
++        DrmOutput *output = outPtr.data();
++        if (!output) {
++            continue;
++        }
++        const auto it = m_outputs.find(output);
++        if (it == m_outputs.end() || !it->second) {
++            continue;
++        }
++        OutputState &st = *it->second;
++        st.tracks.clear();
++        st.dominantVideoId = 0;
++        st.probeBoostDeadlineNs = 0;
++        if (active) {
++            st.lastSignificantContentNs = nowNs;
++        }
++        evaluateOutput(st, nowNs);
++    }
++}
++
+ void DrmSeamlessDrrController::notifyHighInteractionInput()
+ {
+     const int64_t nowNs = monotonicNowNs();
+@@ -686,19 +713,23 @@
+ void DrmSeamlessDrrController::evaluateOutput(OutputState &st, int64_t nowNs)
+ {
+     DrmOutput *output = st.output;
+-    if (!output || !output->isEnabled() || output->dpmsMode() != BackendOutput::DpmsMode::On || output->lease() != nullptr) {
++    if (!m_sessionActive || !isOutputDpmsOn(output)) {
++        st.dominantVideoId = 0;
+         st.reason = Reason::Disabled;
+         st.targetMHz = 0;
+         stopTimer(st);
++        maybeEmitOutputState(st);
+         return;
+     }
+ 
+     const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(output->currentMode());
+     const auto &modes = output->seamlessModes();
+     if (!desiredMode || modes.size() <= 1) {
++        st.dominantVideoId = 0;
+         st.reason = Reason::Unavailable;
+         st.targetMHz = desiredMode ? desiredMode->refreshRate() : 0;
+         stopTimer(st);
++        maybeEmitOutputState(st);
+         return;
+     }
+ 
+@@ -706,16 +737,19 @@
+     const uint32_t currentMHz = effectiveOutputRefreshMHz(output);
+ 
+     if (isVrrActive(output)) {
++        st.dominantVideoId = 0;
+         st.reason = Reason::VrrYield;
+         st.targetMHz = desiredMHz;
+         stopTimer(st);
+         if (currentMHz != desiredMHz) {
+             output->setActiveSeamlessMode(nullptr);
+         }
++        maybeEmitOutputState(st);
+         return;
+     }
+ 
+     if (m_powerProfile == QLatin1StringView("performance")) {
++        st.dominantVideoId = 0;
+         st.reason = Reason::ProfileLock;
+         st.targetMHz = desiredMHz;
+         stopTimer(st);
+@@ -725,6 +759,7 @@
+                 st.switchCounts[static_cast<int>(Reason::ProfileLock)]++;
+             }
+         }
++        maybeEmitOutputState(st);
+         return;
+     }
+ 
+@@ -937,6 +972,10 @@
+         && (effectiveOutputRefreshMHz(output) == lowestMode->refreshRate())
+         && (nextDeadlineNs == 0);
+ 
++    if (chosenReason == Reason::Idle && bestDominantId == 0) {
++        st.dominantVideoId = 0;
++    }
++
+     if (settledInIdle) {
+         stopTimer(st);
+     } else if (nextDeadlineNs > nowNs) {
+@@ -944,6 +983,7 @@
+     } else {
+         stopTimer(st);
+     }
++    maybeEmitOutputState(st);
+ }
+ 
+ void DrmSeamlessDrrController::armTimerFor(OutputState &st, int64_t nowNs, int64_t deadlineNs)
+@@ -969,6 +1009,69 @@
+     st.timerFireAtNs = 0;
+ }
+ 
++bool DrmSeamlessDrrController::isOutputDpmsOn(const DrmOutput *output)
++{
++    return output && output->isEnabled() && output->dpmsMode() == BackendOutput::DpmsMode::On && output->lease() == nullptr;
++}
++
++void DrmSeamlessDrrController::maybeEmitOutputState(OutputState &st)
++{
++    if (!st.output) {
++        return;
++    }
++    LastEmittedScene current;
++    current.valid = true;
++    current.dpmsOn = isOutputDpmsOn(st.output);
++    current.sessionActive = m_sessionActive;
++    current.reason = st.reason;
++    current.hasDominantVideo = (st.dominantVideoId != 0);
++    current.powerProfile = m_powerProfile;
++
++    if (st.lastEmitted == current) {
++        return;
++    }
++    st.lastEmitted = current;
++
++    QVariantMap payload;
++    payload.insert(QStringLiteral("dpmsOn"), current.dpmsOn);
++    payload.insert(QStringLiteral("sessionActive"), current.sessionActive);
++    payload.insert(QStringLiteral("reason"), reasonToString(current.reason));
++    payload.insert(QStringLiteral("hasDominantVideo"), current.hasDominantVideo);
++    payload.insert(QStringLiteral("powerProfile"), current.powerProfile);
++    Q_EMIT outputStateChanged(st.outputName, payload);
++}
++
++void DrmSeamlessDrrController::eraseOutputAndEmitRemoved(DrmOutput *output)
++{
++    QString removedName;
++    bool shouldEmit = false;
++    const auto it = m_outputs.find(output);
++    if (it != m_outputs.end()) {
++        if (it->second) {
++            if (it->second->evalTimer) {
++                it->second->evalTimer->stop();
++            }
++            shouldEmit = it->second->lastEmitted.valid;
++            removedName = it->second->outputName;
++        }
++        m_outputs.erase(it);
++    }
++    if (shouldEmit) {
++        emitRemovedOutputState(removedName);
++    }
++}
++
++void DrmSeamlessDrrController::emitRemovedOutputState(const QString &outputName)
++{
++    QVariantMap payload;
++    payload.insert(QStringLiteral("dpmsOn"), false);
++    payload.insert(QStringLiteral("sessionActive"), m_sessionActive);
++    payload.insert(QStringLiteral("reason"), QStringLiteral("REMOVED"));
++    payload.insert(QStringLiteral("hasDominantVideo"), false);
++    payload.insert(QStringLiteral("powerProfile"), m_powerProfile);
++    Q_EMIT outputStateChanged(outputName, payload);
++}
++
+ int64_t DrmSeamlessDrrController::monotonicNowNs()
+ {
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+@@ -1264,6 +1367,9 @@
+         const OutputState &st = *stPtr;
+         QJsonObject obj;
+         obj.insert(QStringLiteral("name"), output->name());
++        obj.insert(QStringLiteral("dpmsOn"), isOutputDpmsOn(output));
++        obj.insert(QStringLiteral("sessionActive"), m_sessionActive);
++        obj.insert(QStringLiteral("hasDominantVideo"), st.dominantVideoId != 0);
+         obj.insert(QStringLiteral("reason"), reasonToString(st.reason));
+         obj.insert(QStringLiteral("currentMHz"), static_cast<qint64>(effectiveOutputRefreshMHz(output)));
+         obj.insert(QStringLiteral("targetMHz"), static_cast<qint64>(st.targetMHz));
+@@ -1289,6 +1395,7 @@
+ 
+     QJsonObject root;
+     root.insert(QStringLiteral("enabled"), DrmOutput::isSeamlessDrrEnabled());
++    root.insert(QStringLiteral("sessionActive"), m_sessionActive);
+     root.insert(QStringLiteral("powerProfile"), m_powerProfile);
+     root.insert(QStringLiteral("inputSpyInstalled"), m_inputSpy != nullptr);
+     root.insert(QStringLiteral("outputs"), outputsArr);
+diff -ruN kwin-orig/src/backends/drm/drm_seamless_drr.h kwin-new/src/backends/drm/drm_seamless_drr.h
+--- a/src/backends/drm/drm_seamless_drr.h	2026-12-31 20:10:04.062271041 +0000
++++ b/src/backends/drm/drm_seamless_drr.h	2026-12-31 20:14:08.174831886 +0000
+@@ -16,6 +16,7 @@
+ #include <QSize>
+ #include <QString>
+ #include <QTimer>
++#include <QVariantMap>
+ 
+ #include <cstdint>
+ #include <deque>
+@@ -56,6 +57,7 @@
+     void onSeamlessModesProbed(DrmOutput *output);
+     void onSeamlessModeApplied(DrmOutput *output, const std::shared_ptr<DrmConnectorMode> &mode);
+     void onSessionAwoke(DrmOutput *output);
++    void setSessionActive(bool active);
+     void onFramePresented(DrmOutput *output, const SeamlessDrrFrameInfo &info);
+ 
+     void notifyHighInteractionInput();
+@@ -64,6 +66,9 @@
+     QString statusJson() const;
+     static QString reasonToString(Reason reason);
+ 
++Q_SIGNALS:
++    void outputStateChanged(const QString &outputName, const QVariantMap &state);
++
+ private:
+     struct CadenceSample {
+         int64_t tsNs = 0;
+@@ -94,8 +99,21 @@
+         int validCount = 0;
+     };
+ 
++    struct LastEmittedScene {
++        bool valid = false;
++        bool dpmsOn = false;
++        bool sessionActive = false;
++        Reason reason = Reason::Disabled;
++        bool hasDominantVideo = false;
++        QString powerProfile;
++
++        bool operator==(const LastEmittedScene &other) const = default;
++    };
++
+     struct OutputState {
+         DrmOutput *output = nullptr;
++        QString outputName;
++        LastEmittedScene lastEmitted;
+         std::unique_ptr<QTimer> evalTimer;
+         int64_t timerFireAtNs = 0;
+ 
+@@ -166,6 +184,10 @@
+     void evaluateOutput(OutputState &st, int64_t nowNs);
+     void armTimerFor(OutputState &st, int64_t nowNs, int64_t deadlineNs);
+     void stopTimer(OutputState &st);
++    void maybeEmitOutputState(OutputState &st);
++    void eraseOutputAndEmitRemoved(DrmOutput *output);
++    void emitRemovedOutputState(const QString &outputName);
++    static bool isOutputDpmsOn(const DrmOutput *output);
+ 
+     static int64_t monotonicNowNs();
+     static CleanSpanResult computeCleanSpan(const std::deque<CadenceSample> &samples,
+@@ -197,6 +219,7 @@
+     std::unique_ptr<DrrInputEventSpy> m_inputSpy;
+     std::unordered_map<DrmOutput *, std::unique_ptr<OutputState>> m_outputs;
+     QString m_powerProfile = QStringLiteral("balanced");
++    bool m_sessionActive = true;
+ };
+ 
+ } // namespace KWin
