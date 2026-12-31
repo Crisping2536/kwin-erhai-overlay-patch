@@ -1,0 +1,2103 @@
+diff -ruN kwin_src/src/backends/drm/CMakeLists.txt kwin_work/src/backends/drm/CMakeLists.txt
+--- a/src/backends/drm/CMakeLists.txt	2026-10-16 08:52:01.000000000 +0000
++++ b/src/backends/drm/CMakeLists.txt	2026-12-31 17:36:34.162979447 +0000
+@@ -22,6 +22,7 @@
+     drm_property.cpp
+     drm_qpainter_backend.cpp
+     drm_qpainter_layer.cpp
++    drm_seamless_drr.cpp
+     drm_virtual_egl_layer.cpp
+     drm_virtual_output.cpp
+ )
+diff -ruN kwin_src/src/backends/drm/drm_backend.cpp kwin_work/src/backends/drm/drm_backend.cpp
+--- a/src/backends/drm/drm_backend.cpp	2026-12-31 16:13:42.000000000 +0000
++++ b/src/backends/drm/drm_backend.cpp	2026-12-31 17:46:14.528113861 +0000
+@@ -19,6 +19,7 @@
+ #include "drm_layer.h"
+ #include "drm_logging.h"
+ #include "drm_output.h"
++#include "drm_seamless_drr.h"
+ #include "drm_pipeline.h"
+ #include "drm_qpainter_backend.h"
+ #include "drm_render_backend.h"
+@@ -177,6 +178,15 @@
+         });
+         qCDebug(KWIN_DRM) << "chose" << m_gpus.front()->drmDevice()->path() << "as the primary GPU";
+     }
++    if (DrmOutput::isSeamlessDrrEnabled() && !m_seamlessDrrController) {
++        m_seamlessDrrController = std::make_unique<DrmSeamlessDrrController>();
++        for (const auto &gpu : m_gpus) {
++            const auto gpuOutputs = gpu->drmOutputs();
++            for (DrmOutput *out : gpuOutputs) {
++                m_seamlessDrrController->addOutput(out);
++            }
++        }
++    }
+     if (DrmOutput::isSeamlessModeSwitchEnabled() && !m_seamlessTestInterface) {
+         m_seamlessTestInterface = std::make_unique<DrmSeamlessModeTestInterface>(this);
+     }
+@@ -279,11 +289,21 @@
+ void DrmBackend::addOutput(DrmAbstractOutput *o)
+ {
+     m_outputs.append(o);
++    if (m_seamlessDrrController) {
++        if (auto *drmOut = qobject_cast<DrmOutput *>(o)) {
++            m_seamlessDrrController->addOutput(drmOut);
++        }
++    }
+     Q_EMIT outputAdded(o);
+ }
+ 
+ void DrmBackend::removeOutput(DrmAbstractOutput *o)
+ {
++    if (m_seamlessDrrController) {
++        if (auto *drmOut = qobject_cast<DrmOutput *>(o)) {
++            m_seamlessDrrController->removeOutput(drmOut);
++        }
++    }
+     m_outputs.removeOne(o);
+     Q_EMIT outputRemoved(o);
+ }
+@@ -484,6 +504,11 @@
+     return m_gpus.front()->eglDisplay();
+ }
+ 
++DrmSeamlessDrrController *DrmBackend::seamlessDrrController() const
++{
++    return m_seamlessDrrController.get();
++}
++
+ DrmSeamlessModeTestInterface::DrmSeamlessModeTestInterface(DrmBackend *backend)
+     : QObject(nullptr)
+     , m_backend(backend)
+@@ -542,6 +567,17 @@
+     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+ }
+ 
++QString DrmSeamlessModeTestInterface::drrStatus() const
++{
++    if (const DrmSeamlessDrrController *ctrl = m_backend->seamlessDrrController()) {
++        return ctrl->statusJson();
++    }
++    QJsonObject root;
++    root.insert(QStringLiteral("enabled"), false);
++    root.insert(QStringLiteral("outputs"), QJsonArray());
++    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
++}
++
+ bool DrmSeamlessModeTestInterface::setModeHz(uint mHz)
+ {
+     return setOutputModeHz(QString(), mHz);
+diff -ruN kwin_src/src/backends/drm/drm_backend.h kwin_work/src/backends/drm/drm_backend.h
+--- a/src/backends/drm/drm_backend.h	2026-12-31 16:13:42.000000000 +0000
++++ b/src/backends/drm/drm_backend.h	2026-12-31 17:38:59.251824692 +0000
+@@ -30,6 +30,7 @@
+ class DrmGpu;
+ class DrmVirtualOutput;
+ class DrmRenderBackend;
++class DrmSeamlessDrrController;
+ class DrmSeamlessModeTestInterface;
+ 
+ class KWIN_EXPORT DrmBackend : public OutputBackend
+@@ -44,6 +45,7 @@
+     std::unique_ptr<QPainterBackend> createQPainterBackend() override;
+     std::unique_ptr<EglBackend> createOpenGLBackend() override;
+     EglDisplay *sceneEglDisplayObject() const override;
++    DrmSeamlessDrrController *seamlessDrrController() const;
+ 
+     bool initialize() override;
+ 
+@@ -93,6 +95,7 @@
+     std::vector<std::unique_ptr<DrmGpu>> m_gpus;
+     QList<DrmVirtualOutput *> m_virtualOutputs;
+     DrmRenderBackend *m_renderBackend = nullptr;
++    std::unique_ptr<DrmSeamlessDrrController> m_seamlessDrrController;
+     std::unique_ptr<DrmSeamlessModeTestInterface> m_seamlessTestInterface;
+ };
+ 
+@@ -107,6 +110,7 @@
+ 
+ public Q_SLOTS:
+     Q_SCRIPTABLE QString status() const;
++    Q_SCRIPTABLE QString drrStatus() const;
+     // Target refresh rate in millihertz (0 resets to desiredMode).
+     Q_SCRIPTABLE bool setModeHz(uint mHz);
+     Q_SCRIPTABLE bool setOutputModeHz(const QString &outputName, uint mHz);
+diff -ruN kwin_src/src/backends/drm/drm_output.cpp kwin_work/src/backends/drm/drm_output.cpp
+--- a/src/backends/drm/drm_output.cpp	2026-12-31 16:14:36.000000000 +0000
++++ b/src/backends/drm/drm_output.cpp	2026-12-31 17:38:59.251824692 +0000
+@@ -12,6 +12,7 @@
+ #include "drm_crtc.h"
+ #include "drm_gpu.h"
+ #include "drm_pipeline.h"
++#include "drm_seamless_drr.h"
+ 
+ #include "core/brightnessdevice.h"
+ #include "core/colortransformation.h"
+@@ -42,7 +43,8 @@
+ 
+ static bool s_disableTripleBufferingSet = false;
+ static const bool s_disableTripleBuffering = qEnvironmentVariableIntValue("KWIN_DRM_DISABLE_TRIPLE_BUFFERING", &s_disableTripleBufferingSet) == 1;
+-static const bool s_enableSeamlessModeSwitch = environmentVariableBoolValue("KWIN_DRM_SEAMLESS_MODE_SWITCH").value_or(false);
++static const bool s_enableSeamlessDrr = environmentVariableBoolValue("KWIN_DRM_SEAMLESS_DRR").value_or(false);
++static const bool s_enableSeamlessModeSwitch = environmentVariableBoolValue("KWIN_DRM_SEAMLESS_MODE_SWITCH").value_or(false) || s_enableSeamlessDrr;
+ 
+ DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pipeline)
+     : m_gpu(conn->gpu())
+@@ -105,12 +107,21 @@
+     if (m_pipeline) {
+         m_pipeline->resetSeamlessMode();
+     }
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onOutputStateChanged(this);
++    }
+ }
+ 
+ void DrmOutput::leaseEnded()
+ {
+     qCDebug(KWIN_DRM) << "ended lease for connector" << m_pipeline->connector()->id();
+     m_lease = nullptr;
++    if (isSeamlessModeSwitchEnabled()) {
++        m_seamlessModesProbePending = true;
++    }
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onOutputStateChanged(this);
++    }
+ }
+ 
+ DrmLease *DrmOutput::lease() const
+@@ -881,6 +892,33 @@
+     return s_enableSeamlessModeSwitch;
+ }
+ 
++bool DrmOutput::isSeamlessDrrEnabled()
++{
++    return s_enableSeamlessDrr;
++}
++
++void DrmOutput::setSeamlessDrrController(DrmSeamlessDrrController *controller)
++{
++    m_seamlessDrrController = controller;
++}
++
++bool DrmOutput::wantsSeamlessDrrSampling() const
++{
++    return s_enableSeamlessDrr
++        && m_seamlessDrrController != nullptr
++        && m_state.enabled
++        && m_state.dpmsMode == DpmsMode::On
++        && m_lease == nullptr
++        && m_seamlessModes.size() > 1;
++}
++
++void DrmOutput::recordSeamlessDrrFrame(const SeamlessDrrFrameInfo &info)
++{
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onFramePresented(this, info);
++    }
++}
++
+ const QList<std::shared_ptr<DrmConnectorMode>> &DrmOutput::seamlessModes() const
+ {
+     return m_seamlessModes;
+@@ -977,6 +1015,9 @@
+     qCInfo(KWIN_DRM) << "Seamless mode probe on" << name()
+                      << desiredMode->size() << "desired:" << desiredMode->refreshRate()
+                      << "mHz -> reachable:" << rates;
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onSeamlessModesProbed(this);
++    }
+ }
+ 
+ bool DrmOutput::setActiveSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode)
+@@ -1042,6 +1083,9 @@
+     if (m_renderLoop) {
+         m_renderLoop->setRefreshRate(mode->refreshRate());
+     }
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onSeamlessModeApplied(this, mode);
++    }
+ }
+ 
+ void DrmOutput::seamlessModeFailed()
+@@ -1076,6 +1120,9 @@
+             }
+         }
+     }
++    if (m_seamlessDrrController) {
++        m_seamlessDrrController->onSessionAwoke(this);
++    }
+ }
+ 
+ void DrmOutput::setAutoRotateAvailable(bool isAvailable)
+diff -ruN kwin_src/src/backends/drm/drm_output.h kwin_work/src/backends/drm/drm_output.h
+--- a/src/backends/drm/drm_output.h	2026-12-31 16:13:42.000000000 +0000
++++ b/src/backends/drm/drm_output.h	2026-12-31 17:36:34.170979447 +0000
+@@ -31,6 +31,7 @@
+ class DrmPipeline;
+ class DumbSwapchain;
+ class DrmLease;
++class DrmSeamlessDrrController;
+ class OutputChangeSet;
+ 
+ class KWIN_EXPORT DrmOutput : public DrmAbstractOutput
+@@ -73,6 +74,10 @@
+     void maybeUpdateDpmsState();
+ 
+     static bool isSeamlessModeSwitchEnabled();
++    static bool isSeamlessDrrEnabled();
++    void setSeamlessDrrController(DrmSeamlessDrrController *controller);
++    bool wantsSeamlessDrrSampling() const override;
++    void recordSeamlessDrrFrame(const SeamlessDrrFrameInfo &info) override;
+     const QList<std::shared_ptr<DrmConnectorMode>> &seamlessModes() const;
+     std::shared_ptr<DrmConnectorMode> activeSeamlessMode() const;
+     bool setActiveSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode);
+@@ -119,6 +124,7 @@
+     uint64_t m_seamlessSwitchCount = 0;
+     uint64_t m_seamlessSwitchFailureCount = 0;
+     uint64_t m_seamlessProbeCount = 0;
++    DrmSeamlessDrrController *m_seamlessDrrController = nullptr;
+ };
+ 
+ }
+diff -ruN kwin_src/src/backends/drm/drm_seamless_drr.cpp kwin_work/src/backends/drm/drm_seamless_drr.cpp
+--- a/src/backends/drm/drm_seamless_drr.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backends/drm/drm_seamless_drr.cpp	2026-12-31 17:51:55.188082552 +0000
+@@ -0,0 +1,1300 @@
++/*
++    KWin - the KDE window manager
++    This file is part of the KDE project.
++
++    SPDX-FileCopyrightText: 2026 KWin Contributors
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "drm_seamless_drr.h"
++
++#include "core/renderloop.h"
++#include "drm_connector.h"
++#include "drm_logging.h"
++#include "drm_output.h"
++#include "drm_pipeline.h"
++#include "input.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCall>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusVariant>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QMetaObject>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <limits>
++#include <vector>
++
++namespace KWin
++{
++
++namespace
++{
++
++constexpr int64_t kNsPerMs = 1'000'000;
++constexpr int64_t kNsPerSec = 1'000'000'000;
++
++constexpr int64_t kInputMaxHoldNs = 1300 * kNsPerMs;
++constexpr int64_t kTypingHoldNs = 1000 * kNsPerMs;
++constexpr int64_t kProbeBoostHoldNs = 2500 * kNsPerMs;
++constexpr int64_t kIdleGraceNs = 1800 * kNsPerMs;
++constexpr int64_t kDownshiftCooldownNs = 2000 * kNsPerMs;
++
++constexpr int64_t kCadenceWindowNs = 2000 * kNsPerMs;
++constexpr int64_t kLongCadenceWindowNs = 2500 * kNsPerMs;
++constexpr int64_t kLocalCadenceWindowNs = 500 * kNsPerMs;
++constexpr int64_t kSampleRetentionNs = 3200 * kNsPerMs;
++constexpr int64_t kTrackPruneNs = 3500 * kNsPerMs;
++constexpr int64_t kActiveContentTimeoutNs = 1600 * kNsPerMs;
++constexpr int64_t kProbeGapThresholdNs = 500 * kNsPerMs;
++constexpr int64_t kMidLayerSustainNs = 300 * kNsPerMs;
++
++constexpr size_t kMaxSamplesPerTrack = 240;
++constexpr int kPostSwitchBlankingFrames = 2;
++
++constexpr uint32_t kTypingMinMHz = 59000;
++constexpr double kTinyDamageAreaRatio = 0.005; // 0.5%
++constexpr double kTinyLowFreqHz = 4.0;
++constexpr double kDominantVideoAreaRatio = 0.15; // 15%
++constexpr double kMinVideoDamageAreaRatio = 0.15; // 15% actual damaged area for non-overlay video
++constexpr double kMinValidRatio = 0.85;
++constexpr double kLocalDivergenceRatio = 0.05;
++constexpr double kOutlierLowFactor = 0.35;
++constexpr double kOutlierHighFactor = 1.75;
++constexpr double k48vs50ThresholdHz = 24.49;
++constexpr double kMultiplierMatchTol = 0.035;
++
++constexpr QLatin1StringView kPowerProfilesService("org.freedesktop.UPower.PowerProfiles");
++constexpr QLatin1StringView kPowerProfilesPath("/org/freedesktop/UPower/PowerProfiles");
++constexpr QLatin1StringView kPowerProfilesInterface("org.freedesktop.UPower.PowerProfiles");
++constexpr QLatin1StringView kDBusPropertiesInterface("org.freedesktop.DBus.Properties");
++
++bool isVrrActive(const DrmOutput *output)
++{
++    if (!output || !(output->capabilities() & BackendOutput::Capability::Vrr)) {
++        return false;
++    }
++    const VrrPolicy policy = output->vrrPolicy();
++    if (policy == VrrPolicy::Always) {
++        return true;
++    }
++    if (policy == VrrPolicy::Automatic && output->renderLoop()) {
++        return output->renderLoop()->activeWindowControlsVrrRefreshRate();
++    }
++    return false;
++}
++
++uint32_t effectiveOutputRefreshMHz(const DrmOutput *output)
++{
++    if (!output) {
++        return 0;
++    }
++    if (const DrmPipeline *pipeline = output->pipeline()) {
++        if (const auto pending = pipeline->pendingSeamlessMode()) {
++            return pending->refreshRate();
++        }
++        if (const auto inFlight = pipeline->inFlightSeamlessMode()) {
++            return inFlight->refreshRate();
++        }
++    }
++    if (const auto active = output->activeSeamlessMode()) {
++        return active->refreshRate();
++    }
++    if (const auto desired = output->currentMode()) {
++        return desired->refreshRate();
++    }
++    return 0;
++}
++
++bool isNear48Or50MHz(uint32_t mHz, bool &is48, bool &is50)
++{
++    const double hz = static_cast<double>(mHz) / 1000.0;
++    is48 = std::abs(hz - 48.0) <= 0.7;
++    is50 = std::abs(hz - 50.0) <= 0.7;
++    return is48 || is50;
++}
++
++bool isDominantVideoSurface(bool isHardwareOverlay,
++                            bool isVideoContentType,
++                            double screenAreaRatio,
++                            double damageAreaRatio)
++{
++    if (isHardwareOverlay || isVideoContentType) {
++        return true;
++    }
++    return screenAreaRatio >= kDominantVideoAreaRatio && damageAreaRatio >= kMinVideoDamageAreaRatio;
++}
++
++} // namespace
++
++DrmSeamlessDrrController::DrrInputEventSpy::DrrInputEventSpy(DrmSeamlessDrrController *controller)
++    : m_controller(controller)
++{
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pointerMotion(PointerMotionEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pointerButton(PointerButtonEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pointerAxis(PointerAxisEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::keyboardKey(KeyboardKeyEvent *)
++{
++    m_controller->notifyTypingInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::touchDown(TouchDownEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::touchMotion(TouchMotionEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::touchUp(TouchUpEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pinchGestureBegin(PointerPinchGestureBeginEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pinchGestureUpdate(PointerPinchGestureUpdateEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pinchGestureEnd(PointerPinchGestureEndEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::pinchGestureCancelled(PointerPinchGestureCancelEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::swipeGestureBegin(PointerSwipeGestureBeginEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::swipeGestureUpdate(PointerSwipeGestureUpdateEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::swipeGestureEnd(PointerSwipeGestureEndEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::swipeGestureCancelled(PointerSwipeGestureCancelEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::holdGestureBegin(PointerHoldGestureBeginEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::holdGestureEnd(PointerHoldGestureEndEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::holdGestureCancelled(PointerHoldGestureCancelEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletToolProximityEvent(TabletToolProximityEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletToolAxisEvent(TabletToolAxisEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletToolTipEvent(TabletToolTipEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletToolButtonEvent(TabletToolButtonEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletPadButtonEvent(TabletPadButtonEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletPadStripEvent(TabletPadStripEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletPadRingEvent(TabletPadRingEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++void DrmSeamlessDrrController::DrrInputEventSpy::tabletPadDialEvent(TabletPadDialEvent *)
++{
++    m_controller->notifyHighInteractionInput();
++}
++
++DrmSeamlessDrrController::DrmSeamlessDrrController(QObject *parent)
++    : QObject(parent)
++{
++    initPowerProfileMonitor();
++    QMetaObject::invokeMethod(this, &DrmSeamlessDrrController::ensureInputSpyInstalled, Qt::QueuedConnection);
++}
++
++DrmSeamlessDrrController::~DrmSeamlessDrrController()
++{
++    if (m_inputSpy) {
++        if (InputRedirection *in = input()) {
++            in->uninstallInputEventSpy(m_inputSpy.get());
++        }
++        m_inputSpy.reset();
++    }
++    for (auto &[output, st] : m_outputs) {
++        if (st && st->evalTimer) {
++            st->evalTimer->stop();
++        }
++        if (output) {
++            output->disconnect(this);
++            output->setSeamlessDrrController(nullptr);
++        }
++    }
++    m_outputs.clear();
++}
++
++void DrmSeamlessDrrController::ensureInputSpyInstalled()
++{
++    if (m_inputSpy) {
++        return;
++    }
++    if (InputRedirection *in = input()) {
++        m_inputSpy = std::make_unique<DrrInputEventSpy>(this);
++        in->installInputEventSpy(m_inputSpy.get());
++    }
++}
++
++void DrmSeamlessDrrController::initPowerProfileMonitor()
++{
++    QDBusConnection sysBus = QDBusConnection::systemBus();
++    if (!sysBus.isConnected()) {
++        return;
++    }
++    const bool ok = sysBus.connect(QString(kPowerProfilesService),
++                                   QString(kPowerProfilesPath),
++                                   QString(kDBusPropertiesInterface),
++                                   QStringLiteral("PropertiesChanged"),
++                                   this,
++                                   SLOT(handlePowerProfilePropertiesChanged(QString,QVariantMap,QStringList)));
++    if (!ok) {
++        qCWarning(KWIN_DRM) << "Seamless DRR failed to subscribe to UPower.PowerProfiles PropertiesChanged";
++    }
++    queryPowerProfileAsync();
++}
++
++void DrmSeamlessDrrController::queryPowerProfileAsync()
++{
++    QDBusConnection sysBus = QDBusConnection::systemBus();
++    if (!sysBus.isConnected()) {
++        return;
++    }
++    QDBusMessage msg = QDBusMessage::createMethodCall(QString(kPowerProfilesService),
++                                                      QString(kPowerProfilesPath),
++                                                      QString(kDBusPropertiesInterface),
++                                                      QStringLiteral("Get"));
++    msg << QString(kPowerProfilesInterface) << QStringLiteral("ActiveProfile");
++    QDBusPendingCall call = sysBus.asyncCall(msg, 2000);
++    auto *watcher = new QDBusPendingCallWatcher(call, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher]() {
++        QDBusPendingReply<QDBusVariant> reply = *watcher;
++        if (!reply.isError()) {
++            const QString profile = reply.value().variant().toString();
++            if (!profile.isEmpty()) {
++                setPowerProfile(profile);
++            }
++        }
++        watcher->deleteLater();
++    });
++}
++
++void DrmSeamlessDrrController::handlePowerProfilePropertiesChanged(const QString &interfaceName,
++                                                                   const QVariantMap &changedProperties,
++                                                                   const QStringList &invalidatedProperties)
++{
++    if (interfaceName != kPowerProfilesInterface) {
++        return;
++    }
++    const auto it = changedProperties.constFind(QStringLiteral("ActiveProfile"));
++    if (it != changedProperties.constEnd()) {
++        const QString profile = it->toString();
++        if (!profile.isEmpty()) {
++            setPowerProfile(profile);
++        }
++        return;
++    }
++    if (invalidatedProperties.contains(QStringLiteral("ActiveProfile"))) {
++        queryPowerProfileAsync();
++    }
++}
++
++void DrmSeamlessDrrController::setPowerProfile(const QString &profile)
++{
++    if (m_powerProfile == profile) {
++        return;
++    }
++    qCInfo(KWIN_DRM) << "Seamless DRR power profile changed:" << m_powerProfile << "->" << profile;
++    m_powerProfile = profile;
++    evaluateAllOutputs(monotonicNowNs());
++}
++
++void DrmSeamlessDrrController::addOutput(DrmOutput *output)
++{
++    if (!output || m_outputs.contains(output)) {
++        return;
++    }
++    auto st = std::make_unique<OutputState>();
++    st->output = output;
++    st->evalTimer = std::make_unique<QTimer>(nullptr);
++    st->evalTimer->setSingleShot(true);
++    st->evalTimer->setTimerType(Qt::PreciseTimer);
++    connect(st->evalTimer.get(), &QTimer::timeout, this, [this, output]() {
++        const auto it = m_outputs.find(output);
++        if (it == m_outputs.end()) {
++            return;
++        }
++        it->second->timerFireAtNs = 0;
++        evaluateOutput(*it->second, monotonicNowNs());
++    });
++
++    output->setSeamlessDrrController(this);
++    connect(output, &QObject::destroyed, this, [this, output]() {
++        const auto it = m_outputs.find(output);
++        if (it != m_outputs.end()) {
++            if (it->second && it->second->evalTimer) {
++                it->second->evalTimer->stop();
++            }
++            m_outputs.erase(it);
++        }
++    });
++    connect(output, &BackendOutput::enabledChanged, this, [this, output]() {
++        onOutputStateChanged(output);
++    });
++    connect(output, &BackendOutput::dpmsModeChanged, this, [this, output]() {
++        onOutputStateChanged(output);
++    });
++    connect(output, &BackendOutput::currentModeChanged, this, [this, output]() {
++        onOutputStateChanged(output);
++    });
++    connect(output, &BackendOutput::vrrPolicyChanged, this, [this, output]() {
++        onOutputStateChanged(output);
++    });
++
++    OutputState *rawSt = st.get();
++    m_outputs.emplace(output, std::move(st));
++    evaluateOutput(*rawSt, monotonicNowNs());
++}
++
++void DrmSeamlessDrrController::removeOutput(DrmOutput *output)
++{
++    if (!output) {
++        return;
++    }
++    output->setSeamlessDrrController(nullptr);
++    output->disconnect(this);
++    const auto it = m_outputs.find(output);
++    if (it != m_outputs.end()) {
++        if (it->second && it->second->evalTimer) {
++            it->second->evalTimer->stop();
++        }
++        m_outputs.erase(it);
++    }
++}
++
++void DrmSeamlessDrrController::onOutputStateChanged(DrmOutput *output)
++{
++    const auto it = m_outputs.find(output);
++    if (it == m_outputs.end()) {
++        return;
++    }
++    OutputState &st = *it->second;
++    if (!output->isEnabled() || output->dpmsMode() != BackendOutput::DpmsMode::On || output->lease() != nullptr) {
++        st.tracks.clear();
++        st.dominantVideoId = 0;
++        st.blankingFramesRemaining = 0;
++        st.pendingBreakAfterSwitch = false;
++        st.probeBoostDeadlineNs = 0;
++        stopTimer(st);
++    }
++    evaluateOutput(st, monotonicNowNs());
++}
++
++void DrmSeamlessDrrController::onSeamlessModesProbed(DrmOutput *output)
++{
++    const auto it = m_outputs.find(output);
++    if (it == m_outputs.end()) {
++        return;
++    }
++    OutputState &st = *it->second;
++    const int64_t nowNs = monotonicNowNs();
++    // Give newly probed output a brief idle grace period before dropping to 30 Hz.
++    st.lastSignificantContentNs = std::max(st.lastSignificantContentNs, nowNs);
++    evaluateOutput(st, nowNs);
++}
++
++void DrmSeamlessDrrController::onSeamlessModeApplied(DrmOutput *output, const std::shared_ptr<DrmConnectorMode> &)
++{
++    const auto it = m_outputs.find(output);
++    if (it == m_outputs.end()) {
++        return;
++    }
++    OutputState &st = *it->second;
++    st.blankingFramesRemaining = kPostSwitchBlankingFrames;
++    st.pendingBreakAfterSwitch = true;
++}
++
++void DrmSeamlessDrrController::onSessionAwoke(DrmOutput *output)
++{
++    const auto it = m_outputs.find(output);
++    if (it == m_outputs.end()) {
++        return;
++    }
++    OutputState &st = *it->second;
++    const int64_t nowNs = monotonicNowNs();
++    st.tracks.clear();
++    st.dominantVideoId = 0;
++    st.blankingFramesRemaining = kPostSwitchBlankingFrames;
++    st.pendingBreakAfterSwitch = true;
++    st.probeBoostDeadlineNs = 0;
++    st.lastSwitchNs = 0;
++    st.lastSignificantContentNs = nowNs;
++    evaluateOutput(st, nowNs);
++}
++
++void DrmSeamlessDrrController::notifyHighInteractionInput()
++{
++    const int64_t nowNs = monotonicNowNs();
++    const int64_t deadline = nowNs + kInputMaxHoldNs;
++    for (auto &[output, stPtr] : m_outputs) {
++        if (!stPtr) {
++            continue;
++        }
++        OutputState &st = *stPtr;
++        const bool wasActive = (nowNs < st.inputMaxDeadlineNs);
++        st.inputMaxDeadlineNs = std::max(st.inputMaxDeadlineNs, deadline);
++        if (!wasActive || st.reason != Reason::InputMax) {
++            evaluateOutput(st, nowNs);
++        } else if (!st.evalTimer->isActive()) {
++            armTimerFor(st, nowNs, st.inputMaxDeadlineNs);
++        }
++    }
++}
++
++void DrmSeamlessDrrController::notifyTypingInput()
++{
++    const int64_t nowNs = monotonicNowNs();
++    const int64_t deadline = nowNs + kTypingHoldNs;
++    for (auto &[output, stPtr] : m_outputs) {
++        if (!stPtr) {
++            continue;
++        }
++        OutputState &st = *stPtr;
++        const bool wasActive = (nowNs < st.typingDeadlineNs);
++        st.typingDeadlineNs = std::max(st.typingDeadlineNs, deadline);
++        if (nowNs < st.inputMaxDeadlineNs) {
++            // Never downgrade active INPUT_MAX; just keep deadline updated.
++            continue;
++        }
++        if (!wasActive || st.reason != Reason::Typing) {
++            evaluateOutput(st, nowNs);
++        } else if (!st.evalTimer->isActive()) {
++            armTimerFor(st, nowNs, st.typingDeadlineNs);
++        }
++    }
++}
++
++void DrmSeamlessDrrController::onFramePresented(DrmOutput *output, const SeamlessDrrFrameInfo &info)
++{
++    ensureInputSpyInstalled();
++
++    const auto it = m_outputs.find(output);
++    if (it == m_outputs.end() || !it->second) {
++        return;
++    }
++    OutputState &st = *it->second;
++    const int64_t nowNs = monotonicNowNs();
++    const int64_t sampleTsNs = info.frameTimestampNs > 0 ? info.frameTimestampNs : nowNs;
++
++    if (info.hasActiveAnimation) {
++        st.inputMaxDeadlineNs = std::max(st.inputMaxDeadlineNs, nowNs + kInputMaxHoldNs);
++    }
++
++    const uint32_t currentMHz = effectiveOutputRefreshMHz(output);
++    const auto desiredMode = output->currentMode();
++    const uint32_t desiredMHz = desiredMode ? desiredMode->refreshRate() : currentMHz;
++    const bool runningBelowDesired = (desiredMHz > 0 && currentMHz > 0 && currentMHz < desiredMHz);
++
++    const bool inBlanking = (st.blankingFramesRemaining > 0);
++    if (st.blankingFramesRemaining > 0) {
++        st.blankingFramesRemaining--;
++    }
++
++    for (const SeamlessDrrSurfaceSample &snap : info.surfaces) {
++        if (snap.drrSurfaceId == 0) {
++            continue;
++        }
++        SurfaceTrack &tr = st.tracks[snap.drrSurfaceId];
++        tr.lastSeenNs = nowNs;
++        tr.lastScreenAreaRatio = snap.screenAreaRatio;
++        tr.lastIsHardwareOverlay = snap.isHardwareOverlay;
++        tr.lastIsVideoContentType = snap.isVideoContentType;
++        tr.explicitFrameRateMHz = snap.explicitFrameRateMHz;
++
++        const bool updated = (snap.contentUpdateSeq != 0 && snap.contentUpdateSeq != tr.lastContentSeq);
++        if (!updated) {
++            continue;
++        }
++
++        const bool isDominantCandidate = isDominantVideoSurface(snap.isHardwareOverlay,
++                                                                snap.isVideoContentType,
++                                                                snap.screenAreaRatio,
++                                                                snap.damageAreaRatio);
++
++        // Only consider Probe Boost on actual dominant video updates (never on tiny cursor/typing repaints).
++        const uint64_t seqDelta = (tr.lastContentSeq > 0 && snap.contentUpdateSeq > tr.lastContentSeq)
++            ? (snap.contentUpdateSeq - tr.lastContentSeq)
++            : 1;
++        if (seqDelta >= 2) {
++            if (tr.multiCommitStreak < 10) {
++                tr.multiCommitStreak++;
++            }
++        } else {
++            tr.multiCommitStreak = 0;
++        }
++        const bool bufferSizeChanged = tr.lastBufferSize.isValid()
++            && snap.bufferSize.isValid()
++            && tr.lastBufferSize != snap.bufferSize;
++        const bool resumedAfterGap = tr.lastUpdateNs > 0 && (nowNs - tr.lastUpdateNs) > kProbeGapThresholdNs;
++        const bool swappedDominantSurface = isDominantCandidate
++            && st.dominantVideoId != 0
++            && st.dominantVideoId != snap.drrSurfaceId;
++        const bool multiCommitBurst = (tr.multiCommitStreak >= 2);
++
++        if (runningBelowDesired && isDominantCandidate
++            && (bufferSizeChanged || resumedAfterGap || swappedDominantSurface || multiCommitBurst)) {
++            st.probeBoostDeadlineNs = std::max(st.probeBoostDeadlineNs, nowNs + kProbeBoostHoldNs);
++            st.probeBoostCount++;
++            tr.multiCommitStreak = 0;
++            tr.samples.clear();
++            qCDebug(KWIN_DRM) << "Seamless DRR probe boost on" << output->name()
++                              << "surface" << snap.drrSurfaceId
++                              << "sizeChanged=" << bufferSizeChanged
++                              << "gap=" << resumedAfterGap
++                              << "swapped=" << swappedDominantSurface
++                              << "multiCommit=" << multiCommitBurst;
++        }
++
++        const bool hadIdleGap = (tr.lastUpdateNs == 0 || (nowNs - tr.lastUpdateNs) > kProbeGapThresholdNs);
++        tr.lastContentSeq = snap.contentUpdateSeq;
++        tr.lastBufferSize = snap.bufferSize;
++        tr.lastDamageAreaRatio = snap.damageAreaRatio;
++        tr.lastUpdateNs = nowNs;
++        if (hadIdleGap) {
++            tr.activeSinceNs = nowNs;
++        }
++
++        if (!inBlanking) {
++            int64_t ts = sampleTsNs;
++            if (!tr.samples.empty() && ts <= tr.samples.back().tsNs) {
++                ts = nowNs;
++            }
++            if (tr.samples.empty() || ts > tr.samples.back().tsNs) {
++                CadenceSample s;
++                s.tsNs = ts;
++                s.breakBefore = hadIdleGap || st.pendingBreakAfterSwitch;
++                tr.samples.push_back(s);
++                while (tr.samples.size() > kMaxSamplesPerTrack) {
++                    tr.samples.pop_front();
++                }
++            }
++        }
++        const int64_t cutoff = std::max(nowNs, sampleTsNs) - kSampleRetentionNs;
++        while (!tr.samples.empty() && tr.samples.front().tsNs < cutoff) {
++            tr.samples.pop_front();
++        }
++    }
++
++    if (!inBlanking && st.pendingBreakAfterSwitch) {
++        st.pendingBreakAfterSwitch = false;
++    }
++
++    for (auto trIt = st.tracks.begin(); trIt != st.tracks.end();) {
++        if (nowNs - trIt->second.lastSeenNs > kTrackPruneNs) {
++            if (st.dominantVideoId == trIt->first) {
++                st.dominantVideoId = 0;
++            }
++            trIt = st.tracks.erase(trIt);
++        } else {
++            ++trIt;
++        }
++    }
++
++    evaluateOutput(st, nowNs);
++}
++
++void DrmSeamlessDrrController::evaluateAllOutputs(int64_t nowNs)
++{
++    for (auto &[output, stPtr] : m_outputs) {
++        if (stPtr) {
++            evaluateOutput(*stPtr, nowNs);
++        }
++    }
++}
++
++void DrmSeamlessDrrController::evaluateOutput(OutputState &st, int64_t nowNs)
++{
++    DrmOutput *output = st.output;
++    if (!output || !output->isEnabled() || output->dpmsMode() != BackendOutput::DpmsMode::On || output->lease() != nullptr) {
++        st.reason = Reason::Disabled;
++        st.targetMHz = 0;
++        stopTimer(st);
++        return;
++    }
++
++    const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(output->currentMode());
++    const auto &modes = output->seamlessModes();
++    if (!desiredMode || modes.size() <= 1) {
++        st.reason = Reason::Unavailable;
++        st.targetMHz = desiredMode ? desiredMode->refreshRate() : 0;
++        stopTimer(st);
++        return;
++    }
++
++    const uint32_t desiredMHz = desiredMode->refreshRate();
++    const uint32_t currentMHz = effectiveOutputRefreshMHz(output);
++
++    if (isVrrActive(output)) {
++        st.reason = Reason::VrrYield;
++        st.targetMHz = desiredMHz;
++        stopTimer(st);
++        if (currentMHz != desiredMHz) {
++            output->setActiveSeamlessMode(nullptr);
++        }
++        return;
++    }
++
++    if (m_powerProfile == QLatin1StringView("performance")) {
++        st.reason = Reason::ProfileLock;
++        st.targetMHz = desiredMHz;
++        stopTimer(st);
++        if (currentMHz != desiredMHz) {
++            if (output->setActiveSeamlessMode(desiredMode)) {
++                st.lastSwitchNs = nowNs;
++                st.switchCounts[static_cast<int>(Reason::ProfileLock)]++;
++            }
++        }
++        return;
++    }
++
++    // Collect votes from input, probe boost, and visible content layers.
++    std::shared_ptr<DrmConnectorMode> bestMode;
++    Reason bestReason = Reason::Idle;
++    int64_t nextDeadlineNs = 0;
++    auto considerDeadline = [&nextDeadlineNs, nowNs](int64_t deadline) {
++        if (deadline > nowNs) {
++            if (nextDeadlineNs == 0 || deadline < nextDeadlineNs) {
++                nextDeadlineNs = deadline;
++            }
++        }
++    };
++
++    auto applyVote = [&bestMode, &bestReason](const std::shared_ptr<DrmConnectorMode> &mode, Reason reason) {
++        if (!mode) {
++            return;
++        }
++        if (!bestMode || mode->refreshRate() > bestMode->refreshRate()) {
++            bestMode = mode;
++            bestReason = reason;
++        }
++    };
++
++    const bool inputMaxActive = (nowNs < st.inputMaxDeadlineNs);
++    if (inputMaxActive) {
++        applyVote(desiredMode, Reason::InputMax);
++        considerDeadline(st.inputMaxDeadlineNs);
++    }
++
++    const bool probeBoostActive = (nowNs < st.probeBoostDeadlineNs);
++    if (probeBoostActive) {
++        applyVote(desiredMode, Reason::ProbeBoost);
++        considerDeadline(st.probeBoostDeadlineNs);
++    }
++
++    const bool typingActive = (nowNs < st.typingDeadlineNs);
++    if (typingActive) {
++        applyVote(selectTypingMode(modes, desiredMHz), Reason::Typing);
++        considerDeadline(st.typingDeadlineNs);
++    }
++
++    // Content cadence voting across active visible surfaces.
++    bool anyContentActive = false;
++    bool anyContentHold = false;
++    bool anyDeferDownshift = false;
++    uint64_t bestDominantId = 0;
++    double bestDominantScore = -1.0;
++    double dominantRateHz = 0.0;
++    double dominantValidRatio = 0.0;
++    double dominantDamageRatio = 0.0;
++    bool dominantIsOverlay = false;
++
++    for (const auto &[surfId, tr] : st.tracks) {
++        if (tr.lastUpdateNs <= 0 || (nowNs - tr.lastUpdateNs) > kActiveContentTimeoutNs) {
++            continue;
++        }
++
++        const bool isDominantVideo = isDominantVideoSurface(tr.lastIsHardwareOverlay,
++                                                            tr.lastIsVideoContentType,
++                                                            tr.lastScreenAreaRatio,
++                                                            tr.lastDamageAreaRatio);
++
++        const CleanSpanResult cs = computeCleanSpan(tr.samples, nowNs, kCadenceWindowNs, isDominantVideo);
++
++        // Filter tiny low-frequency updates (e.g., VS Code 2 Hz / 0.0035% cursor blink).
++        if (!isDominantVideo && tr.lastDamageAreaRatio < kTinyDamageAreaRatio) {
++            const bool sustainedFast = cs.valid && cs.rateHz >= kTinyLowFreqHz
++                && (nowNs - tr.activeSinceNs) >= kMidLayerSustainNs;
++            if (!sustainedFast) {
++                continue;
++            }
++        }
++
++        // Mid-size dynamic overlays (0.5%-15%, e.g., danmaku / widgets / UI controls)
++        // must remain continuously active for >= 300 ms before triggering upshift.
++        if (!isDominantVideo && (nowNs - tr.activeSinceNs) < kMidLayerSustainNs) {
++            considerDeadline(tr.activeSinceNs + kMidLayerSustainNs);
++            continue;
++        }
++
++        anyContentActive = true;
++        st.lastSignificantContentNs = std::max(st.lastSignificantContentNs, tr.lastUpdateNs);
++        considerDeadline(tr.lastUpdateNs + kIdleGraceNs);
++
++        if (isDominantVideo) {
++            const double score = (tr.lastIsHardwareOverlay ? 10.0 : 0.0) + tr.lastScreenAreaRatio;
++            if (score > bestDominantScore) {
++                bestDominantScore = score;
++                bestDominantId = surfId;
++                dominantRateHz = cs.valid ? cs.rateHz : 0.0;
++                dominantValidRatio = cs.validRatio;
++                dominantDamageRatio = tr.lastDamageAreaRatio;
++                dominantIsOverlay = tr.lastIsHardwareOverlay;
++            }
++        }
++
++        if (tr.explicitFrameRateMHz.has_value()) {
++            const double explicitHz = static_cast<double>(*tr.explicitFrameRateMHz) / 1000.0;
++            bool dummyHold = false;
++            auto mode = selectModeForRate(modes, desiredMHz, explicitHz, currentMHz, tr.samples, nowNs, dummyHold);
++            applyVote(mode, Reason::VideoMatch);
++            continue;
++        }
++
++        if (cs.hold) {
++            anyContentHold = true;
++            continue;
++        }
++        if (!cs.valid) {
++            // Not enough samples yet to classify; hold current rate until window fills.
++            anyContentHold = true;
++            continue;
++        }
++        if (cs.deferDownshift) {
++            anyDeferDownshift = true;
++        }
++
++        bool rateHold = false;
++        auto mode = selectModeForRate(modes, desiredMHz, cs.rateHz, currentMHz, tr.samples, nowNs, rateHold);
++        if (rateHold) {
++            anyContentHold = true;
++        } else {
++            applyVote(mode, Reason::VideoMatch);
++        }
++    }
++
++    if (bestDominantId != 0) {
++        st.dominantVideoId = bestDominantId;
++    }
++    st.lastDominantRateHz = dominantRateHz;
++    st.lastDominantValidRatio = dominantValidRatio;
++    st.lastDominantDamageRatio = dominantDamageRatio;
++    st.lastDominantIsOverlay = dominantIsOverlay;
++
++    const bool anyHigherInputOrProbe = inputMaxActive || probeBoostActive;
++    std::shared_ptr<DrmConnectorMode> targetMode;
++    Reason chosenReason = Reason::Idle;
++
++    if (anyHigherInputOrProbe) {
++        targetMode = bestMode ? bestMode : desiredMode;
++        chosenReason = bestReason;
++    } else if (anyContentHold && (!bestMode || bestMode->refreshRate() <= currentMHz)) {
++        // Freeze current refresh rate when content stream is jittery/buffering or warming up,
++        // unless typing or another classified layer demands a higher rate.
++        chosenReason = Reason::Hold;
++        targetMode = output->activeSeamlessMode();
++        if (!targetMode) {
++            targetMode = desiredMode;
++        }
++    } else if (bestMode) {
++        targetMode = bestMode;
++        chosenReason = bestReason;
++    } else if (!anyContentActive) {
++        const int64_t idleDeadline = st.lastSignificantContentNs + kIdleGraceNs;
++        if (st.lastSignificantContentNs > 0 && nowNs < idleDeadline) {
++            // Still in idle grace window; hold current mode and schedule one-shot drop.
++            chosenReason = Reason::Hold;
++            targetMode = output->activeSeamlessMode();
++            if (!targetMode) {
++                targetMode = desiredMode;
++            }
++            considerDeadline(idleDeadline);
++        } else {
++            chosenReason = Reason::Idle;
++            targetMode = selectLowestMode(modes, desiredMHz);
++        }
++    } else {
++        chosenReason = Reason::Hold;
++        targetMode = output->activeSeamlessMode();
++        if (!targetMode) {
++            targetMode = desiredMode;
++        }
++    }
++
++    if (!targetMode) {
++        targetMode = desiredMode;
++    }
++    // Enforce hard ceiling: never exceed user desiredMode.
++    if (targetMode->refreshRate() > desiredMHz) {
++        targetMode = desiredMode;
++    }
++
++    const uint32_t targetMHz = targetMode->refreshRate();
++    st.reason = chosenReason;
++    st.targetMHz = targetMHz;
++
++    bool shouldSwitch = (targetMHz != currentMHz);
++    if (shouldSwitch && targetMHz <= currentMHz) {
++        if (anyDeferDownshift && chosenReason != Reason::Idle) {
++            shouldSwitch = false;
++        } else if (st.lastSwitchNs > 0 && (nowNs - st.lastSwitchNs) < kDownshiftCooldownNs) {
++            shouldSwitch = false;
++            considerDeadline(st.lastSwitchNs + kDownshiftCooldownNs);
++        }
++    }
++
++    if (shouldSwitch) {
++        if (output->setActiveSeamlessMode(targetMode)) {
++            st.lastSwitchNs = nowNs;
++            st.switchCounts[static_cast<int>(chosenReason)]++;
++        }
++    }
++
++    // Hard red line: zero periodic wakeups in IDLE once at lowest refresh rate.
++    const auto lowestMode = selectLowestMode(modes, desiredMHz);
++    const bool settledInIdle = (chosenReason == Reason::Idle)
++        && lowestMode
++        && (effectiveOutputRefreshMHz(output) == lowestMode->refreshRate())
++        && (nextDeadlineNs == 0);
++
++    if (settledInIdle) {
++        stopTimer(st);
++    } else if (nextDeadlineNs > nowNs) {
++        armTimerFor(st, nowNs, nextDeadlineNs);
++    } else {
++        stopTimer(st);
++    }
++}
++
++void DrmSeamlessDrrController::armTimerFor(OutputState &st, int64_t nowNs, int64_t deadlineNs)
++{
++    if (!st.evalTimer || deadlineNs <= nowNs) {
++        return;
++    }
++    // Avoid churning QTimer on high-frequency input events: only reschedule if inactive
++    // or if the new deadline is earlier than the currently armed timeout.
++    if (st.evalTimer->isActive() && st.timerFireAtNs > 0 && st.timerFireAtNs <= deadlineNs) {
++        return;
++    }
++    const int64_t delayMs = std::max<int64_t>(1, (deadlineNs - nowNs + kNsPerMs - 1) / kNsPerMs);
++    st.timerFireAtNs = deadlineNs;
++    st.evalTimer->start(static_cast<int>(std::min<int64_t>(delayMs, 60'000)));
++}
++
++void DrmSeamlessDrrController::stopTimer(OutputState &st)
++{
++    if (st.evalTimer && st.evalTimer->isActive()) {
++        st.evalTimer->stop();
++    }
++    st.timerFireAtNs = 0;
++}
++
++int64_t DrmSeamlessDrrController::monotonicNowNs()
++{
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++DrmSeamlessDrrController::CleanSpanResult DrmSeamlessDrrController::computeCleanSpan(
++    const std::deque<CadenceSample> &samples,
++    int64_t nowNs,
++    int64_t windowNs,
++    bool checkLocalDivergence)
++{
++    CleanSpanResult res;
++    if (samples.size() < 5) {
++        return res;
++    }
++
++    const int64_t refNs = std::max(nowNs, samples.back().tsNs);
++    const int64_t cutoffNs = refNs - windowNs;
++
++    std::vector<int64_t> intervals;
++    intervals.reserve(samples.size());
++    for (size_t i = 1; i < samples.size(); ++i) {
++        if (samples[i].tsNs < cutoffNs) {
++            continue;
++        }
++        if (samples[i].breakBefore) {
++            continue;
++        }
++        const int64_t dt = samples[i].tsNs - samples[i - 1].tsNs;
++        if (dt > 0) {
++            intervals.push_back(dt);
++        }
++    }
++
++    if (intervals.size() < 4) {
++        return res;
++    }
++
++    std::vector<int64_t> sorted = intervals;
++    std::sort(sorted.begin(), sorted.end());
++    const size_t n = sorted.size();
++    const double med = (n % 2 == 1)
++        ? static_cast<double>(sorted[n / 2])
++        : 0.5 * static_cast<double>(sorted[n / 2 - 1] + sorted[n / 2]);
++    if (med <= 0.0) {
++        res.hold = true;
++        return res;
++    }
++
++    const double lowCut = kOutlierLowFactor * med;
++    const double highCut = kOutlierHighFactor * med;
++    int64_t sumValid = 0;
++    int validCount = 0;
++    for (const int64_t dt : intervals) {
++        const double d = static_cast<double>(dt);
++        if (d > lowCut && d < highCut) {
++            sumValid += dt;
++            validCount++;
++        }
++    }
++
++    res.validCount = validCount;
++    res.validRatio = static_cast<double>(validCount) / static_cast<double>(intervals.size());
++    if (validCount < 4 || sumValid <= 0 || res.validRatio < kMinValidRatio) {
++        res.hold = true;
++        return res;
++    }
++
++    res.rateHz = (static_cast<double>(validCount) * static_cast<double>(kNsPerSec)) / static_cast<double>(sumValid);
++    res.valid = true;
++
++    if (checkLocalDivergence) {
++        const int64_t localCutoff = refNs - kLocalCadenceWindowNs;
++        int64_t localSum = 0;
++        int localValid = 0;
++        for (size_t i = 1; i < samples.size(); ++i) {
++            if (samples[i].tsNs < localCutoff || samples[i].breakBefore) {
++                continue;
++            }
++            const int64_t dt = samples[i].tsNs - samples[i - 1].tsNs;
++            if (dt > 0) {
++                const double d = static_cast<double>(dt);
++                if (d > lowCut && d < highCut) {
++                    localSum += dt;
++                    localValid++;
++                }
++            }
++        }
++        if (localValid >= 3 && localSum > 0) {
++            const double localHz = (static_cast<double>(localValid) * static_cast<double>(kNsPerSec)) / static_cast<double>(localSum);
++            if (std::abs(localHz - res.rateHz) / res.rateHz >= kLocalDivergenceRatio) {
++                res.deferDownshift = true;
++            }
++        }
++    }
++
++    return res;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmSeamlessDrrController::selectTypingMode(
++    const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++    uint32_t maxMHz)
++{
++    std::shared_ptr<DrmConnectorMode> best;
++    for (const auto &m : modes) {
++        if (!m || m->refreshRate() > maxMHz) {
++            continue;
++        }
++        if (m->refreshRate() >= kTypingMinMHz) {
++            if (!best || m->refreshRate() < best->refreshRate()) {
++                best = m;
++            }
++        }
++    }
++    if (best) {
++        return best;
++    }
++    // Fallback to highest mode <= maxMHz if display has no >= 59 Hz mode.
++    for (const auto &m : modes) {
++        if (m && m->refreshRate() <= maxMHz) {
++            if (!best || m->refreshRate() > best->refreshRate()) {
++                best = m;
++            }
++        }
++    }
++    return best;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmSeamlessDrrController::selectLowestMode(
++    const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++    uint32_t maxMHz)
++{
++    std::shared_ptr<DrmConnectorMode> lowest;
++    for (const auto &m : modes) {
++        if (!m || m->refreshRate() > maxMHz) {
++            continue;
++        }
++        if (!lowest || m->refreshRate() < lowest->refreshRate()) {
++            lowest = m;
++        }
++    }
++    return lowest;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmSeamlessDrrController::findModeNearHz(
++    const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++    uint32_t maxMHz,
++    double targetHz,
++    double toleranceHz)
++{
++    std::shared_ptr<DrmConnectorMode> best;
++    double bestDiff = toleranceHz;
++    for (const auto &m : modes) {
++        if (!m || m->refreshRate() > maxMHz) {
++            continue;
++        }
++        const double hz = static_cast<double>(m->refreshRate()) / 1000.0;
++        const double diff = std::abs(hz - targetHz);
++        if (diff <= bestDiff) {
++            bestDiff = diff;
++            best = m;
++        }
++    }
++    return best;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmSeamlessDrrController::selectModeForRate(
++    const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++    uint32_t maxMHz,
++    double rateHz,
++    uint32_t currentMHz,
++    const std::deque<CadenceSample> &samples,
++    int64_t nowNs,
++    bool &holdOut)
++{
++    holdOut = false;
++    if (rateHz <= 0.0 || modes.isEmpty()) {
++        return nullptr;
++    }
++
++    // Hard 24.49 Hz decision boundary between 23.976/24p -> 48 Hz and 25p -> 50 Hz.
++    if (rateHz >= 22.5 && rateHz <= 26.5) {
++        const bool want50 = (rateHz >= k48vs50ThresholdHz);
++        const double targetHz = want50 ? 50.0 : 48.0;
++        auto candidate = findModeNearHz(modes, maxMHz, targetHz, 0.7);
++        if (candidate) {
++            bool cur48 = false;
++            bool cur50 = false;
++            if (isNear48Or50MHz(currentMHz, cur48, cur50)) {
++                const bool crossing48and50 = (cur48 && want50) || (cur50 && !want50);
++                if (crossing48and50) {
++                    const CleanSpanResult longCs = computeCleanSpan(samples, nowNs, kLongCadenceWindowNs, false);
++                    const bool longConfirms = longCs.valid
++                        && longCs.validCount >= 30
++                        && longCs.validRatio >= kMinValidRatio
++                        && ((want50 && longCs.rateHz >= k48vs50ThresholdHz)
++                            || (!want50 && longCs.rateHz < k48vs50ThresholdHz));
++                    if (!longConfirms) {
++                        holdOut = true;
++                        return nullptr;
++                    }
++                }
++            }
++            return candidate;
++        }
++    }
++
++    // Integer multiplier matching strictly restricted to k in {1, 2} (no k=3).
++    std::shared_ptr<DrmConnectorMode> bestMatch;
++    double bestScore = std::numeric_limits<double>::max();
++    for (const auto &m : modes) {
++        if (!m || m->refreshRate() > maxMHz) {
++            continue;
++        }
++        const double modeHz = static_cast<double>(m->refreshRate()) / 1000.0;
++        for (int k : {1, 2}) {
++            const double target = rateHz * static_cast<double>(k);
++            if (target <= 0.0) {
++                continue;
++            }
++            const double relErr = std::abs(modeHz - target) / target;
++            if (relErr <= kMultiplierMatchTol) {
++                // Prefer lowest refresh rate that satisfies k in {1, 2}, breaking ties by smaller relErr.
++                const double score = modeHz + relErr * 10.0;
++                if (score < bestScore) {
++                    bestScore = score;
++                    bestMatch = m;
++                }
++            }
++        }
++    }
++    if (bestMatch) {
++        return bestMatch;
++    }
++
++    // Non-integer cadence fallback (e.g. 1.25x/1.5x playback speed or high-Hz UI):
++    // choose the lowest available mode >= rateHz (up to desiredMHz).
++    std::shared_ptr<DrmConnectorMode> ceilMode;
++    std::shared_ptr<DrmConnectorMode> highestAllowed;
++    for (const auto &m : modes) {
++        if (!m || m->refreshRate() > maxMHz) {
++            continue;
++        }
++        if (!highestAllowed || m->refreshRate() > highestAllowed->refreshRate()) {
++            highestAllowed = m;
++        }
++        const double modeHz = static_cast<double>(m->refreshRate()) / 1000.0;
++        if (modeHz + 0.5 >= rateHz) {
++            if (!ceilMode || m->refreshRate() < ceilMode->refreshRate()) {
++                ceilMode = m;
++            }
++        }
++    }
++    return ceilMode ? ceilMode : highestAllowed;
++}
++
++QString DrmSeamlessDrrController::reasonToString(Reason reason)
++{
++    switch (reason) {
++    case Reason::Disabled:
++        return QStringLiteral("DISABLED");
++    case Reason::Unavailable:
++        return QStringLiteral("UNAVAILABLE");
++    case Reason::VrrYield:
++        return QStringLiteral("VRR_YIELD");
++    case Reason::ProfileLock:
++        return QStringLiteral("PROFILE_LOCK");
++    case Reason::InputMax:
++        return QStringLiteral("INPUT_MAX");
++    case Reason::ProbeBoost:
++        return QStringLiteral("PROBE_BOOST");
++    case Reason::Typing:
++        return QStringLiteral("TYPING");
++    case Reason::VideoMatch:
++        return QStringLiteral("VIDEO_MATCH");
++    case Reason::Hold:
++        return QStringLiteral("HOLD");
++    case Reason::Idle:
++        return QStringLiteral("IDLE");
++    }
++    return QStringLiteral("UNKNOWN");
++}
++
++QString DrmSeamlessDrrController::statusJson() const
++{
++    QJsonArray outputsArr;
++    for (const auto &[output, stPtr] : m_outputs) {
++        if (!output || !stPtr) {
++            continue;
++        }
++        const OutputState &st = *stPtr;
++        QJsonObject obj;
++        obj.insert(QStringLiteral("name"), output->name());
++        obj.insert(QStringLiteral("reason"), reasonToString(st.reason));
++        obj.insert(QStringLiteral("currentMHz"), static_cast<qint64>(effectiveOutputRefreshMHz(output)));
++        obj.insert(QStringLiteral("targetMHz"), static_cast<qint64>(st.targetMHz));
++        obj.insert(QStringLiteral("desiredMHz"), static_cast<qint64>(output->currentMode() ? output->currentMode()->refreshRate() : 0));
++        obj.insert(QStringLiteral("dominantRateHz"), std::round(st.lastDominantRateHz * 1000.0) / 1000.0);
++        obj.insert(QStringLiteral("validRatio"), std::round(st.lastDominantValidRatio * 10000.0) / 10000.0);
++        obj.insert(QStringLiteral("damageRatio"), std::round(st.lastDominantDamageRatio * 1000000.0) / 1000000.0);
++        obj.insert(QStringLiteral("dominantSurfaceId"), static_cast<qint64>(st.dominantVideoId));
++        obj.insert(QStringLiteral("dominantIsOverlay"), st.lastDominantIsOverlay);
++        obj.insert(QStringLiteral("timerActive"), st.evalTimer && st.evalTimer->isActive());
++        obj.insert(QStringLiteral("trackedSurfaces"), static_cast<int>(st.tracks.size()));
++        obj.insert(QStringLiteral("probeBoostCount"), static_cast<qint64>(st.probeBoostCount));
++        obj.insert(QStringLiteral("totalSeamlessSwitches"), static_cast<qint64>(output->seamlessSwitchCount()));
++        obj.insert(QStringLiteral("totalSeamlessFailures"), static_cast<qint64>(output->seamlessSwitchFailureCount()));
++
++        QJsonObject countsObj;
++        for (auto it = st.switchCounts.cbegin(); it != st.switchCounts.cend(); ++it) {
++            countsObj.insert(reasonToString(static_cast<Reason>(it.key())), static_cast<qint64>(it.value()));
++        }
++        obj.insert(QStringLiteral("switchCounts"), countsObj);
++        outputsArr.append(obj);
++    }
++
++    QJsonObject root;
++    root.insert(QStringLiteral("enabled"), DrmOutput::isSeamlessDrrEnabled());
++    root.insert(QStringLiteral("powerProfile"), m_powerProfile);
++    root.insert(QStringLiteral("inputSpyInstalled"), m_inputSpy != nullptr);
++    root.insert(QStringLiteral("outputs"), outputsArr);
++    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
++}
++
++} // namespace KWin
++
++#include "moc_drm_seamless_drr.cpp"
+diff -ruN kwin_src/src/backends/drm/drm_seamless_drr.h kwin_work/src/backends/drm/drm_seamless_drr.h
+--- a/src/backends/drm/drm_seamless_drr.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/backends/drm/drm_seamless_drr.h	2026-12-31 17:51:55.188082552 +0000
+@@ -0,0 +1,202 @@
++/*
++    KWin - the KDE window manager
++    This file is part of the KDE project.
++
++    SPDX-FileCopyrightText: 2026 KWin Contributors
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/backendoutput.h"
++#include "input_event_spy.h"
++
++#include <QHash>
++#include <QObject>
++#include <QSize>
++#include <QString>
++#include <QTimer>
++
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <optional>
++#include <unordered_map>
++
++namespace KWin
++{
++
++class DrmConnectorMode;
++class DrmOutput;
++
++class DrmSeamlessDrrController : public QObject
++{
++    Q_OBJECT
++
++public:
++    enum class Reason {
++        Disabled,
++        Unavailable,
++        VrrYield,
++        ProfileLock,
++        InputMax,
++        ProbeBoost,
++        Typing,
++        VideoMatch,
++        Hold,
++        Idle,
++    };
++
++    explicit DrmSeamlessDrrController(QObject *parent = nullptr);
++    ~DrmSeamlessDrrController() override;
++
++    void addOutput(DrmOutput *output);
++    void removeOutput(DrmOutput *output);
++    void onOutputStateChanged(DrmOutput *output);
++    void onSeamlessModesProbed(DrmOutput *output);
++    void onSeamlessModeApplied(DrmOutput *output, const std::shared_ptr<DrmConnectorMode> &mode);
++    void onSessionAwoke(DrmOutput *output);
++    void onFramePresented(DrmOutput *output, const SeamlessDrrFrameInfo &info);
++
++    void notifyHighInteractionInput();
++    void notifyTypingInput();
++
++    QString statusJson() const;
++    static QString reasonToString(Reason reason);
++
++private:
++    struct CadenceSample {
++        int64_t tsNs = 0;
++        bool breakBefore = false;
++    };
++
++    struct SurfaceTrack {
++        uint64_t lastContentSeq = 0;
++        uint8_t multiCommitStreak = 0;
++        QSize lastBufferSize;
++        int64_t lastUpdateNs = 0;
++        int64_t lastSeenNs = 0;
++        int64_t activeSinceNs = 0;
++        double lastScreenAreaRatio = 0.0;
++        double lastDamageAreaRatio = 0.0;
++        bool lastIsHardwareOverlay = false;
++        bool lastIsVideoContentType = false;
++        std::optional<uint32_t> explicitFrameRateMHz;
++        std::deque<CadenceSample> samples;
++    };
++
++    struct CleanSpanResult {
++        bool valid = false;
++        bool hold = false;
++        bool deferDownshift = false;
++        double rateHz = 0.0;
++        double validRatio = 0.0;
++        int validCount = 0;
++    };
++
++    struct OutputState {
++        DrmOutput *output = nullptr;
++        std::unique_ptr<QTimer> evalTimer;
++        int64_t timerFireAtNs = 0;
++
++        int64_t inputMaxDeadlineNs = 0;
++        int64_t typingDeadlineNs = 0;
++        int64_t probeBoostDeadlineNs = 0;
++        int64_t lastSignificantContentNs = 0;
++        int64_t lastSwitchNs = 0;
++        int blankingFramesRemaining = 0;
++        bool pendingBreakAfterSwitch = false;
++
++        uint64_t dominantVideoId = 0;
++        double lastDominantRateHz = 0.0;
++        double lastDominantValidRatio = 0.0;
++        double lastDominantDamageRatio = 0.0;
++        bool lastDominantIsOverlay = false;
++
++        Reason reason = Reason::Disabled;
++        uint32_t targetMHz = 0;
++        uint64_t probeBoostCount = 0;
++        QHash<int, uint64_t> switchCounts;
++
++        std::unordered_map<uint64_t, SurfaceTrack> tracks;
++    };
++
++    class DrrInputEventSpy : public InputEventSpy
++    {
++    public:
++        explicit DrrInputEventSpy(DrmSeamlessDrrController *controller);
++
++        void pointerMotion(PointerMotionEvent *event) override;
++        void pointerButton(PointerButtonEvent *event) override;
++        void pointerAxis(PointerAxisEvent *event) override;
++        void keyboardKey(KeyboardKeyEvent *event) override;
++        void touchDown(TouchDownEvent *event) override;
++        void touchMotion(TouchMotionEvent *event) override;
++        void touchUp(TouchUpEvent *event) override;
++        void pinchGestureBegin(PointerPinchGestureBeginEvent *event) override;
++        void pinchGestureUpdate(PointerPinchGestureUpdateEvent *event) override;
++        void pinchGestureEnd(PointerPinchGestureEndEvent *event) override;
++        void pinchGestureCancelled(PointerPinchGestureCancelEvent *event) override;
++        void swipeGestureBegin(PointerSwipeGestureBeginEvent *event) override;
++        void swipeGestureUpdate(PointerSwipeGestureUpdateEvent *event) override;
++        void swipeGestureEnd(PointerSwipeGestureEndEvent *event) override;
++        void swipeGestureCancelled(PointerSwipeGestureCancelEvent *event) override;
++        void holdGestureBegin(PointerHoldGestureBeginEvent *event) override;
++        void holdGestureEnd(PointerHoldGestureEndEvent *event) override;
++        void holdGestureCancelled(PointerHoldGestureCancelEvent *event) override;
++        void tabletToolProximityEvent(TabletToolProximityEvent *event) override;
++        void tabletToolAxisEvent(TabletToolAxisEvent *event) override;
++        void tabletToolTipEvent(TabletToolTipEvent *event) override;
++        void tabletToolButtonEvent(TabletToolButtonEvent *event) override;
++        void tabletPadButtonEvent(TabletPadButtonEvent *event) override;
++        void tabletPadStripEvent(TabletPadStripEvent *event) override;
++        void tabletPadRingEvent(TabletPadRingEvent *event) override;
++        void tabletPadDialEvent(TabletPadDialEvent *event) override;
++
++    private:
++        DrmSeamlessDrrController *const m_controller;
++    };
++
++    void ensureInputSpyInstalled();
++    void initPowerProfileMonitor();
++    void queryPowerProfileAsync();
++    void setPowerProfile(const QString &profile);
++
++    void evaluateAllOutputs(int64_t nowNs);
++    void evaluateOutput(OutputState &st, int64_t nowNs);
++    void armTimerFor(OutputState &st, int64_t nowNs, int64_t deadlineNs);
++    void stopTimer(OutputState &st);
++
++    static int64_t monotonicNowNs();
++    static CleanSpanResult computeCleanSpan(const std::deque<CadenceSample> &samples,
++                                            int64_t nowNs,
++                                            int64_t windowNs,
++                                            bool checkLocalDivergence);
++    static std::shared_ptr<DrmConnectorMode> selectTypingMode(const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++                                                              uint32_t maxMHz);
++    static std::shared_ptr<DrmConnectorMode> selectLowestMode(const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++                                                              uint32_t maxMHz);
++    static std::shared_ptr<DrmConnectorMode> selectModeForRate(const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++                                                               uint32_t maxMHz,
++                                                               double rateHz,
++                                                               uint32_t currentMHz,
++                                                               const std::deque<CadenceSample> &samples,
++                                                               int64_t nowNs,
++                                                               bool &holdOut);
++    static std::shared_ptr<DrmConnectorMode> findModeNearHz(const QList<std::shared_ptr<DrmConnectorMode>> &modes,
++                                                            uint32_t maxMHz,
++                                                            double targetHz,
++                                                            double toleranceHz);
++
++private Q_SLOTS:
++    void handlePowerProfilePropertiesChanged(const QString &interfaceName,
++                                             const QVariantMap &changedProperties,
++                                             const QStringList &invalidatedProperties);
++
++private:
++    std::unique_ptr<DrrInputEventSpy> m_inputSpy;
++    std::unordered_map<DrmOutput *, std::unique_ptr<OutputState>> m_outputs;
++    QString m_powerProfile = QStringLiteral("balanced");
++};
++
++} // namespace KWin
+diff -ruN kwin_src/src/compositor.cpp kwin_work/src/compositor.cpp
+--- a/src/compositor.cpp	2026-12-31 16:13:42.000000000 +0000
++++ b/src/compositor.cpp	2026-12-31 17:46:14.528113861 +0000
+@@ -49,12 +49,98 @@
+ #endif
+ 
+ #include <QQuickWindow>
++#include <QSet>
+ #include <optional>
+ #include <ranges>
+ 
+ namespace KWin
+ {
+ 
++namespace
++{
++
++int64_t regionAreaPx(const Region &region)
++{
++    int64_t area = 0;
++    for (const Rect &r : region.rects()) {
++        if (r.width() > 0 && r.height() > 0) {
++            area += static_cast<int64_t>(r.width()) * static_cast<int64_t>(r.height());
++        }
++    }
++    return area;
++}
++
++void collectVisibleDrrSurfaces(Item *item,
++                               SceneView *view,
++                               const RectF &viewport,
++                               const Rect &viewportAligned,
++                               double screenArea,
++                               const QSet<Item *> &hwOverlayItems,
++                               Region &opaqueCovered,
++                               QList<SeamlessDrrSurfaceSample> &out)
++{
++    if (!item || !item->isVisible() || item->opacity() <= 0.0) {
++        return;
++    }
++    if (!viewport.intersects(item->mapToView(item->boundingRect(), view))) {
++        return;
++    }
++    if (qobject_cast<CursorItem *>(item) != nullptr) {
++        return;
++    }
++
++    const QList<Item *> children = item->sortedChildItems();
++    auto it = children.rbegin();
++    for (; it != children.rend(); ++it) {
++        Item *const child = *it;
++        if (child->z() < 0) {
++            break;
++        }
++        collectVisibleDrrSurfaces(child, view, viewport, viewportAligned, screenArea, hwOverlayItems, opaqueCovered, out);
++    }
++
++    if (auto *sw = dynamic_cast<SurfaceItemWayland *>(item)) {
++        if (SurfaceInterface *surface = sw->surface()) {
++            const RectF viewRect = sw->mapToView(sw->rect(), view).intersected(viewport);
++            const Rect viewRectAligned = viewRect.toAlignedRect();
++            const bool isHwOverlay = hwOverlayItems.contains(sw);
++            if (!viewRect.isEmpty() && !viewRectAligned.isEmpty() && (isHwOverlay || !opaqueCovered.contains(viewRectAligned))) {
++                SeamlessDrrSurfaceSample sample;
++                sample.drrSurfaceId = sw->drrSurfaceId();
++                sample.contentUpdateSeq = surface->contentUpdateSequence();
++                sample.bufferSize = sw->bufferSize();
++                sample.screenAreaRatio = screenArea > 0.0 ? (viewRect.width() * viewRect.height()) / screenArea : 0.0;
++                sample.isHardwareOverlay = isHwOverlay;
++                sample.isVideoContentType = (surface->contentType() == ContentType::Video);
++                sample.explicitFrameRateMHz = surface->explicitContentFrameRate();
++
++                const Region bufDmg = surface->lastContentBufferDamage();
++                if (!bufDmg.isEmpty()
++                    && !sw->bufferSize().isEmpty()
++                    && !sw->destinationSize().isEmpty()
++                    && !sw->bufferSourceBox().isEmpty()) {
++                    const Region logicalDmg = sw->mapFromBuffer(bufDmg);
++                    const Region clippedViewDmg = sw->mapToView(logicalDmg, view).intersected(viewportAligned);
++                    sample.damageAreaRatio = screenArea > 0.0
++                        ? static_cast<double>(regionAreaPx(clippedViewDmg)) / screenArea
++                        : 0.0;
++                }
++                out.append(sample);
++            }
++            const Region itemOpaque = sw->opaque();
++            if (!itemOpaque.isEmpty()) {
++                opaqueCovered += sw->mapToView(itemOpaque, view).intersected(viewportAligned);
++            }
++        }
++    }
++
++    for (; it != children.rend(); ++it) {
++        collectVisibleDrrSurfaces(*it, view, viewport, viewportAligned, screenArea, hwOverlayItems, opaqueCovered, out);
++    }
++}
++
++} // namespace
++
+ Compositor *Compositor::create(QObject *parent)
+ {
+     Q_ASSERT(!s_compositor);
+@@ -968,6 +1054,46 @@
+         }
+     }
+ 
++    if (result && output->wantsSeamlessDrrSampling()) {
++        SeamlessDrrFrameInfo drrInfo;
++        const auto nextTs = renderLoop->nextPresentationTimestamp();
++        drrInfo.frameTimestampNs = nextTs.count() > 0 ? nextTs.count() : 0;
++        drrInfo.hasActiveAnimation = (effects && effects->hasActiveFullScreenEffect())
++            || m_renderLoopDrivenAnimationDriver->isRunning();
++
++        QSet<Item *> hwOverlayItems;
++        for (const auto &layer : layers) {
++            if (!layer.view->layer()->isEnabled() || layer.view->layer()->type() == OutputLayerType::Primary) {
++                continue;
++            }
++            if (auto *itemView = dynamic_cast<ItemView *>(layer.view)) {
++                if (Item *ovItem = itemView->item(); ovItem && qobject_cast<CursorItem *>(ovItem) == nullptr) {
++                    hwOverlayItems.insert(ovItem);
++                }
++            }
++        }
++
++        const RectF viewport = primaryView->viewport();
++        const Rect viewportAligned = viewport.toAlignedRect();
++        const double screenArea = viewport.width() * viewport.height();
++        if (screenArea > 0.0) {
++            Region opaqueCovered;
++            if (m_scene->overlayItem()) {
++                const auto overlayChildren = m_scene->overlayItem()->sortedChildItems();
++                for (Item *item : overlayChildren | std::views::reverse) {
++                    collectVisibleDrrSurfaces(item, primaryView, viewport, viewportAligned, screenArea, hwOverlayItems, opaqueCovered, drrInfo.surfaces);
++                }
++            }
++            if (m_scene->containerItem()) {
++                const auto containerChildren = m_scene->containerItem()->sortedChildItems();
++                for (Item *item : containerChildren | std::views::reverse) {
++                    collectVisibleDrrSurfaces(item, primaryView, viewport, viewportAligned, screenArea, hwOverlayItems, opaqueCovered, drrInfo.surfaces);
++                }
++            }
++        }
++        output->recordSeamlessDrrFrame(drrInfo);
++    }
++
+     m_scene->frame(primaryView, frame.get());
+     for (auto &layer : layers) {
+         layer.view->postPaint();
+diff -ruN kwin_src/src/core/backendoutput.cpp kwin_work/src/core/backendoutput.cpp
+--- a/src/core/backendoutput.cpp	2026-10-16 08:52:01.000000000 +0000
++++ b/src/core/backendoutput.cpp	2026-12-31 17:36:34.166979447 +0000
+@@ -780,6 +780,15 @@
+     return false;
+ }
+ 
++bool BackendOutput::wantsSeamlessDrrSampling() const
++{
++    return false;
++}
++
++void BackendOutput::recordSeamlessDrrFrame(const SeamlessDrrFrameInfo &)
++{
++}
++
+ const AutoBrightnessCurve &BackendOutput::autoBrightnessCurve() const
+ {
+     return m_state.autoBrightnessCurve;
+diff -ruN kwin_src/src/core/backendoutput.h kwin_work/src/core/backendoutput.h
+--- a/src/core/backendoutput.h	2026-10-16 08:52:01.000000000 +0000
++++ b/src/core/backendoutput.h	2026-12-31 17:36:34.162979447 +0000
+@@ -15,6 +15,25 @@
+ namespace KWin
+ {
+ 
++struct SeamlessDrrSurfaceSample
++{
++    uint64_t drrSurfaceId = 0;
++    uint64_t contentUpdateSeq = 0;
++    QSize bufferSize;
++    double screenAreaRatio = 0.0;
++    double damageAreaRatio = 0.0;
++    bool isHardwareOverlay = false;
++    bool isVideoContentType = false;
++    std::optional<uint32_t> explicitFrameRateMHz;
++};
++
++struct SeamlessDrrFrameInfo
++{
++    int64_t frameTimestampNs = 0;
++    bool hasActiveAnimation = false;
++    QList<SeamlessDrrSurfaceSample> surfaces;
++};
++
+ class RenderLoop;
+ class OutputConfiguration;
+ class ColorTransformation;
+@@ -299,6 +318,8 @@
+      * use overlay planes, to avoid driver issues
+      */
+     virtual bool overlayLayersLikelyBroken() const;
++    virtual bool wantsSeamlessDrrSampling() const;
++    virtual void recordSeamlessDrrFrame(const SeamlessDrrFrameInfo &info);
+ 
+     /**
+      * The color space in which the scene is blended
+diff -ruN kwin_src/src/scene/surfaceitem.cpp kwin_work/src/scene/surfaceitem.cpp
+--- a/src/scene/surfaceitem.cpp	2026-10-16 08:52:01.000000000 +0000
++++ b/src/scene/surfaceitem.cpp	2026-12-31 17:36:34.166979447 +0000
+@@ -16,6 +16,7 @@
+ #include "utils/common.h"
+ 
+ #include <QPainter>
++#include <atomic>
+ 
+ #include <epoxy/egl.h>
+ #include <utils/drm_format_helper.h>
+@@ -28,6 +29,13 @@
+ SurfaceItem::SurfaceItem(Item *parent)
+     : Item(parent)
+ {
++    static std::atomic<uint64_t> s_nextDrrSurfaceId{1};
++    m_drrSurfaceId = s_nextDrrSurfaceId.fetch_add(1, std::memory_order_relaxed);
++}
++
++uint64_t SurfaceItem::drrSurfaceId() const
++{
++    return m_drrSurfaceId;
+ }
+ 
+ QSizeF SurfaceItem::destinationSize() const
+diff -ruN kwin_src/src/scene/surfaceitem.h kwin_work/src/scene/surfaceitem.h
+--- a/src/scene/surfaceitem.h	2026-10-16 08:52:01.000000000 +0000
++++ b/src/scene/surfaceitem.h	2026-12-31 17:36:34.166979447 +0000
+@@ -68,6 +68,7 @@
+      */
+     std::optional<std::chrono::nanoseconds> recursiveFrameTimeEstimation() const;
+     std::optional<std::chrono::nanoseconds> frameTimeEstimation() const;
++    uint64_t drrSurfaceId() const;
+ 
+ Q_SIGNALS:
+     void damaged();
+@@ -91,6 +92,7 @@
+     std::optional<std::chrono::steady_clock::time_point> m_lastDamage;
+     std::optional<std::chrono::nanoseconds> m_frameTimeEstimation;
+     std::shared_ptr<SyncReleasePoint> m_bufferReleasePoint;
++    uint64_t m_drrSurfaceId = 0;
+ };
+ 
+ class KWIN_EXPORT SurfaceTexture
+diff -ruN kwin_src/src/wayland/surface.cpp kwin_work/src/wayland/surface.cpp
+--- a/src/wayland/surface.cpp	2026-10-16 08:52:01.000000000 +0000
++++ b/src/wayland/surface.cpp	2026-12-31 17:51:55.184082552 +0000
+@@ -683,7 +683,8 @@
+ 
+ void SurfaceInterfacePrivate::applyState(SurfaceState *next)
+ {
+-    const bool bufferChanged = (next->committed & SurfaceState::Field::Buffer) && (current->buffer != next->buffer);
++    const bool bufferAttached = (next->committed & SurfaceState::Field::Buffer);
++    const bool bufferChanged = bufferAttached && (current->buffer != next->buffer);
+     const bool opaqueRegionChanged = (next->committed & SurfaceState::Field::Opaque);
+     const bool transformChanged = (next->committed & SurfaceState::Field::BufferTransform) && (current->bufferTransform != next->bufferTransform);
+     const bool shadowChanged = (next->committed & SurfaceState::Field::Shadow);
+@@ -739,6 +740,18 @@
+         bufferDamage = current->bufferDamage
+                            .united(mapToBuffer(current->damage.intersected(surfaceRect)))
+                            .intersected(bufferRect);
++        if (bufferAttached && !bufferDamage.isEmpty()) {
++            const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                      std::chrono::steady_clock::now().time_since_epoch())
++                                      .count();
++            contentUpdateSeq++;
++            if (lastContentUpdateNs > 0 && (nowNs - lastContentUpdateNs) < 20'000'000) {
++                lastContentBufferDamage = lastContentBufferDamage.united(bufferDamage);
++            } else {
++                lastContentBufferDamage = bufferDamage;
++            }
++            lastContentUpdateNs = nowNs;
++        }
+         current->damage = Region();
+         current->bufferDamage = Region();
+ 
+@@ -900,6 +913,22 @@
+     return d->bufferDamage;
+ }
+ 
++uint64_t SurfaceInterface::contentUpdateSequence() const
++{
++    return d->contentUpdateSeq;
++}
++
++Region SurfaceInterface::lastContentBufferDamage() const
++{
++    return d->lastContentBufferDamage;
++}
++
++std::optional<uint32_t> SurfaceInterface::explicitContentFrameRate() const
++{
++    // Reserved entry point for wp_content_frame_rate_v1 (explicit client cadence).
++    return std::nullopt;
++}
++
+ Region SurfaceInterface::opaque() const
+ {
+     return d->opaqueRegion;
+diff -ruN kwin_src/src/wayland/surface.h kwin_work/src/wayland/surface.h
+--- a/src/wayland/surface.h	2026-10-16 08:52:01.000000000 +0000
++++ b/src/wayland/surface.h	2026-12-31 17:36:34.166979447 +0000
+@@ -140,6 +140,9 @@
+     Region opaque() const;
+     Region input() const;
+     Region bufferDamage() const;
++    uint64_t contentUpdateSequence() const;
++    Region lastContentBufferDamage() const;
++    std::optional<uint32_t> explicitContentFrameRate() const;
+     RectF bufferSourceBox() const;
+     /**
+      * Returns the buffer transform that had been applied to the buffer to compensate for
+diff -ruN kwin_src/src/wayland/surface_p.h kwin_work/src/wayland/surface_p.h
+--- a/src/wayland/surface_p.h	2026-10-16 08:52:01.000000000 +0000
++++ b/src/wayland/surface_p.h	2026-12-31 17:46:14.532113861 +0000
+@@ -214,6 +214,9 @@
+     std::vector<std::unique_ptr<PresentationTimeFeedback>> pendingPresentationFeedbacks;
+ 
+     bool m_tearingDown = false;
++    uint64_t contentUpdateSeq = 0;
++    int64_t lastContentUpdateNs = 0;
++    Region lastContentBufferDamage;
+ 
+ protected:
+     void surface_destroy_resource(Resource *resource) override;

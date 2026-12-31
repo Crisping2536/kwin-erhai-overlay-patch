@@ -1,0 +1,1038 @@
+From: Crisping2536 <Crisping2536@proton.me>
+Date: Thu, 31 Dec 2026 23:59:00 +0800
+Subject: [PATCH 0007] backends/drm: add hardware-agnostic seamless mode switch channel (Phase 1)
+
+Decouple logical user mode (desiredMode / KScreen / wl_output.mode) from the
+internal hardware CRTC mode (activeSeamlessMode) so KWin can probe and perform
+seamless refresh-rate transitions using standard DRM_MODE_ATOMIC_TEST_ONLY
+and non-blocking atomic commits without DRM_MODE_ATOMIC_ALLOW_MODESET.
+
+- Hardware-agnostic probing in DrmOutput::maybeProbeSeamlessModes(): tests
+  same-resolution, same-scan-flag connector modes via DrmPipeline::testSeamlessMode()
+  (DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_NONBLOCK, no ALLOW_MODESET).
+- Internal atomic switching channel: DrmOutput::setActiveSeamlessMode() queues
+  CRTC.MODE_ID blob onto the next regular frame atomic commit (with
+  DrmCommitThread::optimizeCommits() ordering barrier, generation-checked
+  DrmPipeline::pageFlipped() latch, and lock-free failed-commit notification).
+- Synchronizes DrmCommitThread::setModeInfo(), RenderLoop::refreshRate(), and
+  Compositor::composite() OutputFrame refresh duration (wp_presentation) while
+  keeping Output::currentMode(), KScreen config, and wl_output.mode untouched.
+- Gated OFF by default behind KWIN_DRM_SEAMLESS_MODE_SWITCH=1, registering
+  org.kde.KWin.SeamlessModeTest (/SeamlessModeTest) only when enabled.
+
+Signed-off-by: Crisping2536 <Crisping2536@proton.me>
+---
+diff --git a/src/backends/drm/drm_backend.cpp b/src/backends/drm/drm_backend.cpp
+index 89f8ed7..7f8d8a1 100644
+--- a/src/backends/drm/drm_backend.cpp
++++ b/src/backends/drm/drm_backend.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "backends/libinput/libinputbackend.h"
+ #include "core/outputconfiguration.h"
++#include "core/renderloop.h"
+ #include "core/session.h"
+ #include "drm_egl_backend.h"
+ #include "drm_gpu.h"
+@@ -29,7 +30,11 @@
+ #include <KLocalizedString>
+ // Qt
+ #include <QCoreApplication>
++#include <QDBusConnection>
+ #include <QElapsedTimer>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QFileInfo>
+ #include <QSocketNotifier>
+ #include <QStringBuilder>
+@@ -113,10 +118,13 @@ bool DrmBackend::initialize()
+         // some drivers for old GPUs have problems after suspend, which
+         // triggering a modeset works around.
+         for (const auto &gpu : m_gpus) {
++            const auto outputs = gpu->drmOutputs();
+             if (gpu->atomicModeSetting()) {
++                for (DrmOutput *output : outputs) {
++                    output->handleSessionAwoke();
++                }
+                 continue;
+             }
+-            const auto outputs = gpu->drmOutputs();
+             for (const auto &output : outputs) {
+                 output->pipeline()->forceLegacyModeset();
+             }
+@@ -169,6 +177,9 @@ bool DrmBackend::initialize()
+         });
+         qCDebug(KWIN_DRM) << "chose" << m_gpus.front()->drmDevice()->path() << "as the primary GPU";
+     }
++    if (DrmOutput::isSeamlessModeSwitchEnabled() && !m_seamlessTestInterface) {
++        m_seamlessTestInterface = std::make_unique<DrmSeamlessModeTestInterface>(this);
++    }
+     return true;
+ }
+ 
+@@ -472,6 +483,102 @@ EglDisplay *DrmBackend::sceneEglDisplayObject() const
+ {
+     return m_gpus.front()->eglDisplay();
+ }
++
++DrmSeamlessModeTestInterface::DrmSeamlessModeTestInterface(DrmBackend *backend)
++    : QObject(nullptr)
++    , m_backend(backend)
++{
++    if (!QDBusConnection::sessionBus().registerObject(QStringLiteral("/SeamlessModeTest"),
++                                                      this,
++                                                      QDBusConnection::ExportScriptableSlots)) {
++        qCWarning(KWIN_DRM) << "Failed to register /SeamlessModeTest D-Bus object";
++    }
++}
++
++DrmSeamlessModeTestInterface::~DrmSeamlessModeTestInterface()
++{
++    QDBusConnection::sessionBus().unregisterObject(QStringLiteral("/SeamlessModeTest"));
++}
++
++QString DrmSeamlessModeTestInterface::status() const
++{
++    QJsonArray outputsArr;
++    for (const auto &gpu : m_backend->gpus()) {
++        const auto outputs = gpu->drmOutputs();
++        for (const DrmOutput *output : outputs) {
++            QJsonObject obj;
++            obj.insert(QStringLiteral("name"), output->name());
++            obj.insert(QStringLiteral("enabled"), output->isEnabled());
++            obj.insert(QStringLiteral("dpmsMode"), static_cast<int>(output->dpmsMode()));
++            obj.insert(QStringLiteral("renderLoopRefreshRate"), output->renderLoop() ? output->renderLoop()->refreshRate() : 0);
++            obj.insert(QStringLiteral("switchCount"), static_cast<qint64>(output->seamlessSwitchCount()));
++            obj.insert(QStringLiteral("failureCount"), static_cast<qint64>(output->seamlessSwitchFailureCount()));
++            obj.insert(QStringLiteral("probeCount"), static_cast<qint64>(output->seamlessProbeCount()));
++            if (const auto desired = output->currentMode()) {
++                QJsonObject d;
++                d.insert(QStringLiteral("width"), desired->size().width());
++                d.insert(QStringLiteral("height"), desired->size().height());
++                d.insert(QStringLiteral("refreshRate"), static_cast<qint64>(desired->refreshRate()));
++                obj.insert(QStringLiteral("desiredMode"), d);
++            }
++            if (const auto active = output->activeSeamlessMode()) {
++                QJsonObject a;
++                a.insert(QStringLiteral("width"), active->size().width());
++                a.insert(QStringLiteral("height"), active->size().height());
++                a.insert(QStringLiteral("refreshRate"), static_cast<qint64>(active->refreshRate()));
++                obj.insert(QStringLiteral("activeSeamlessMode"), a);
++            }
++            QJsonArray modesArr;
++            for (const auto &m : output->seamlessModes()) {
++                modesArr.append(static_cast<qint64>(m->refreshRate()));
++            }
++            obj.insert(QStringLiteral("seamlessModes"), modesArr);
++            outputsArr.append(obj);
++        }
++    }
++    QJsonObject root;
++    root.insert(QStringLiteral("enabled"), DrmOutput::isSeamlessModeSwitchEnabled());
++    root.insert(QStringLiteral("outputs"), outputsArr);
++    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
++}
++
++bool DrmSeamlessModeTestInterface::setModeHz(uint mHz)
++{
++    return setOutputModeHz(QString(), mHz);
++}
++
++bool DrmSeamlessModeTestInterface::setOutputModeHz(const QString &outputName, uint mHz)
++{
++    for (const auto &gpu : m_backend->gpus()) {
++        const auto outputs = gpu->drmOutputs();
++        for (DrmOutput *output : outputs) {
++            if (!outputName.isEmpty() && output->name() != outputName) {
++                continue;
++            }
++            if (!output->isEnabled() || output->dpmsMode() != BackendOutput::DpmsMode::On) {
++                continue;
++            }
++            if (mHz == 0) {
++                return output->setActiveSeamlessMode(nullptr);
++            }
++            std::shared_ptr<DrmConnectorMode> best;
++            uint bestDelta = 501; // exact match preferred; tolerate <= 500 mHz rounding
++            for (const auto &m : output->seamlessModes()) {
++                const uint rate = m->refreshRate();
++                const uint delta = rate > mHz ? (rate - mHz) : (mHz - rate);
++                if (delta < bestDelta) {
++                    bestDelta = delta;
++                    best = m;
++                }
++            }
++            if (!best) {
++                return false;
++            }
++            return output->setActiveSeamlessMode(best);
++        }
++    }
++    return false;
++}
+ }
+ 
+ #include "moc_drm_backend.cpp"
+diff --git a/src/backends/drm/drm_backend.h b/src/backends/drm/drm_backend.h
+index 67ca5a5..225da33 100644
+--- a/src/backends/drm/drm_backend.h
++++ b/src/backends/drm/drm_backend.h
+@@ -30,6 +30,7 @@ class Cursor;
+ class DrmGpu;
+ class DrmVirtualOutput;
+ class DrmRenderBackend;
++class DrmSeamlessModeTestInterface;
+ 
+ class KWIN_EXPORT DrmBackend : public OutputBackend
+ {
+@@ -92,6 +93,26 @@ private:
+     std::vector<std::unique_ptr<DrmGpu>> m_gpus;
+     QList<DrmVirtualOutput *> m_virtualOutputs;
+     DrmRenderBackend *m_renderBackend = nullptr;
++    std::unique_ptr<DrmSeamlessModeTestInterface> m_seamlessTestInterface;
++};
++
++class DrmSeamlessModeTestInterface : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.KWin.SeamlessModeTest")
++
++public:
++    explicit DrmSeamlessModeTestInterface(DrmBackend *backend);
++    ~DrmSeamlessModeTestInterface() override;
++
++public Q_SLOTS:
++    Q_SCRIPTABLE QString status() const;
++    // Target refresh rate in millihertz (0 resets to desiredMode).
++    Q_SCRIPTABLE bool setModeHz(uint mHz);
++    Q_SCRIPTABLE bool setOutputModeHz(const QString &outputName, uint mHz);
++
++private:
++    DrmBackend *const m_backend;
+ };
+ 
+ }
+diff --git a/src/backends/drm/drm_commit.cpp b/src/backends/drm/drm_commit.cpp
+index c0aa9dd..48f0875 100644
+--- a/src/backends/drm/drm_commit.cpp
++++ b/src/backends/drm/drm_commit.cpp
+@@ -102,6 +102,43 @@ void DrmAtomicCommit::setPresentationMode(PresentationMode mode)
+     m_mode = mode;
+ }
+ 
++void DrmAtomicCommit::setSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode, uint64_t generation)
++{
++    m_seamlessMode = mode;
++    m_seamlessGeneration = generation;
++}
++
++const std::shared_ptr<DrmConnectorMode> &DrmAtomicCommit::seamlessMode() const
++{
++    return m_seamlessMode;
++}
++
++uint64_t DrmAtomicCommit::seamlessGeneration() const
++{
++    return m_seamlessGeneration;
++}
++
++void DrmAtomicCommit::setCommitFailed()
++{
++    m_commitFailed = true;
++}
++
++bool DrmAtomicCommit::commitFailed() const
++{
++    return m_commitFailed;
++}
++
++void DrmAtomicCommit::notifySeamlessCommitFailed()
++{
++    Q_ASSERT(QThread::currentThread() == QCoreApplication::instance()->thread());
++    if (m_defunct || !m_commitFailed || !m_seamlessMode) {
++        return;
++    }
++    for (const auto pipeline : std::as_const(m_pipelines)) {
++        pipeline->seamlessModeCommitFailed(m_seamlessMode, m_seamlessGeneration);
++    }
++}
++
+ bool DrmAtomicCommit::test()
+ {
+     uint32_t flags = DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_NONBLOCK;
+@@ -188,7 +225,7 @@ void DrmAtomicCommit::pageFlipped(std::chrono::nanoseconds timestamp)
+     }
+     m_frames.clear();
+     for (const auto pipeline : std::as_const(m_pipelines)) {
+-        pipeline->pageFlipped(timestamp);
++        pipeline->pageFlipped(timestamp, m_seamlessMode, m_seamlessGeneration);
+     }
+ }
+ 
+@@ -238,6 +275,10 @@ void DrmAtomicCommit::merge(DrmAtomicCommit *onTop)
+     if (onTop->m_vrr) {
+         m_vrr = onTop->m_vrr;
+     }
++    if (onTop->m_seamlessMode) {
++        m_seamlessMode = onTop->m_seamlessMode;
++        m_seamlessGeneration = onTop->m_seamlessGeneration;
++    }
+     if (!m_targetPageflipTime) {
+         m_targetPageflipTime = onTop->m_targetPageflipTime;
+     } else if (onTop->m_targetPageflipTime) {
+diff --git a/src/backends/drm/drm_commit.h b/src/backends/drm/drm_commit.h
+index 337ea46..6437b6b 100644
+--- a/src/backends/drm/drm_commit.h
++++ b/src/backends/drm/drm_commit.h
+@@ -67,6 +67,12 @@ public:
+     void addBuffer(DrmPlane *plane, const std::shared_ptr<DrmFramebuffer> &buffer, const std::shared_ptr<OutputFrame> &frame);
+     void setVrr(DrmCrtc *crtc, bool vrr);
+     void setPresentationMode(PresentationMode mode);
++    void setSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode, uint64_t generation);
++    const std::shared_ptr<DrmConnectorMode> &seamlessMode() const;
++    uint64_t seamlessGeneration() const;
++    void setCommitFailed();
++    bool commitFailed() const;
++    void notifySeamlessCommitFailed();
+ 
+     bool test();
+     bool testAllowModeset();
+@@ -103,6 +109,9 @@ private:
+     std::unordered_map<uint32_t /* object */, std::unordered_map<uint32_t /* property */, uint64_t /* value */>> m_properties;
+     bool m_modeset = false;
+     PresentationMode m_mode = PresentationMode::VSync;
++    std::shared_ptr<DrmConnectorMode> m_seamlessMode;
++    uint64_t m_seamlessGeneration = 0;
++    bool m_commitFailed = false;
+ };
+ 
+ class DrmLegacyCommit : public DrmCommit
+diff --git a/src/backends/drm/drm_commit_thread.cpp b/src/backends/drm/drm_commit_thread.cpp
+index 7e16489..983ba70 100644
+--- a/src/backends/drm/drm_commit_thread.cpp
++++ b/src/backends/drm/drm_commit_thread.cpp
+@@ -193,6 +193,7 @@ void DrmCommitThread::submit()
+             }
+         }
+         for (auto &commit : m_commits) {
++            commit->setCommitFailed();
+             m_commitsToDelete.push_back(std::move(commit));
+         }
+         m_commits.clear();
+@@ -222,8 +223,12 @@ void DrmCommitThread::optimizeCommits(TimePoint pageflipTarget)
+     for (auto it = m_commits.begin(); it != m_commits.end();) {
+         const auto startIt = it;
+         auto &startCommit = *startIt;
++        if (startCommit->seamlessMode()) {
++            it++;
++            continue;
++        }
+         const auto firstNotSamePlaneNotReady = std::find_if(startIt + 1, m_commits.end(), [&startCommit, pageflipTarget](const auto &commit) {
+-            return startCommit->modifiedPlanes() != commit->modifiedPlanes() || !commit->isReadyFor(pageflipTarget);
++            return commit->seamlessMode() || startCommit->modifiedPlanes() != commit->modifiedPlanes() || !commit->isReadyFor(pageflipTarget);
+         });
+         if (firstNotSamePlaneNotReady == startIt + 1) {
+             it++;
+@@ -249,13 +254,16 @@ void DrmCommitThread::optimizeCommits(TimePoint pageflipTarget)
+     // try to move commits that are ready to the front
+     for (auto it = m_commits.begin() + 1; it != m_commits.end();) {
+         auto &commit = *it;
+-        if (!commit->isReadyFor(pageflipTarget)) {
++        if (!commit->isReadyFor(pageflipTarget) || commit->seamlessMode()) {
+             it++;
+             continue;
+         }
+-        // commits that target the same plane(s) need to stay in the same order
++        // commits that target the same plane(s) or cross a CRTC seamless mode barrier need to stay in order
+         const auto &planes = commit->modifiedPlanes();
+         const bool skipping = std::any_of(m_commits.begin(), it, [&planes](const auto &other) {
++            if (other->seamlessMode()) {
++                return true;
++            }
+             return std::ranges::any_of(planes, [&other](DrmPlane *plane) {
+                 return other->modifiedPlanes().contains(plane);
+             });
+@@ -353,8 +361,16 @@ void DrmCommitThread::setPendingCommit(std::unique_ptr<DrmLegacyCommit> &&commit
+ 
+ void DrmCommitThread::clearDroppedCommits()
+ {
+-    std::unique_lock lock(m_mutex);
+-    m_commitsToDelete.clear();
++    std::vector<std::unique_ptr<DrmAtomicCommit>> toDelete;
++    {
++        std::unique_lock lock(m_mutex);
++        toDelete.swap(m_commitsToDelete);
++    }
++    for (const auto &commit : toDelete) {
++        if (commit && commit->commitFailed() && commit->seamlessMode()) {
++            commit->notifySeamlessCommitFailed();
++        }
++    }
+ }
+ 
+ // TODO reduce the default for this, once we have a more accurate way to know when an atomic commit
+diff --git a/src/backends/drm/drm_gpu.cpp b/src/backends/drm/drm_gpu.cpp
+index bb39dfb..11e02b4 100644
+--- a/src/backends/drm/drm_gpu.cpp
++++ b/src/backends/drm/drm_gpu.cpp
+@@ -772,10 +772,12 @@ void DrmGpu::setActive(bool active)
+             for (const DrmOutput *output : std::as_const(m_drmOutputs)) {
+                 output->renderLoop()->uninhibit();
+             }
+-            for (const DrmOutput *output : std::as_const(m_drmOutputs)) {
++            for (DrmOutput *output : std::as_const(m_drmOutputs)) {
+                 // force a modeset with legacy, we can't reliably know if one is needed
+                 if (!atomicModeSetting()) {
+                     output->pipeline()->forceLegacyModeset();
++                } else {
++                    output->handleSessionAwoke();
+                 }
+             }
+         } else {
+diff --git a/src/backends/drm/drm_output.cpp b/src/backends/drm/drm_output.cpp
+index c0e1221..3203323 100644
+--- a/src/backends/drm/drm_output.cpp
++++ b/src/backends/drm/drm_output.cpp
+@@ -23,6 +23,7 @@
+ #include "core/session.h"
+ #include "drm_layer.h"
+ #include "drm_logging.h"
++#include "utils/envvar.h"
+ #include "utils/kernel.h"
+ // Qt
+ #include <QCryptographicHash>
+@@ -30,6 +31,7 @@
+ #include <QPainter>
+ // c++
+ #include <cerrno>
++#include <cstring>
+ // drm
+ #include <drm_fourcc.h>
+ #include <libdrm/drm_mode.h>
+@@ -40,6 +42,7 @@ namespace KWin
+ 
+ static bool s_disableTripleBufferingSet = false;
+ static const bool s_disableTripleBuffering = qEnvironmentVariableIntValue("KWIN_DRM_DISABLE_TRIPLE_BUFFERING", &s_disableTripleBufferingSet) == 1;
++static const bool s_enableSeamlessModeSwitch = environmentVariableBoolValue("KWIN_DRM_SEAMLESS_MODE_SWITCH").value_or(false);
+ 
+ DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pipeline)
+     : m_gpu(conn->gpu())
+@@ -96,6 +99,12 @@ bool DrmOutput::addLeaseObjects(QList<uint32_t> &objectList)
+ void DrmOutput::leased(DrmLease *lease)
+ {
+     m_lease = lease;
++    m_seamlessModes.clear();
++    m_activeSeamlessMode.reset();
++    m_seamlessModesProbePending = false;
++    if (m_pipeline) {
++        m_pipeline->resetSeamlessMode();
++    }
+ }
+ 
+ void DrmOutput::leaseEnded()
+@@ -159,9 +168,63 @@ void DrmOutput::updateConnectorProperties()
+ {
+     updateInformation();
+ 
++    const auto oldModes = m_state.modes;
+     State next = m_state;
+     populateModes(&next);
+     setState(next);
++
++    if (isSeamlessModeSwitchEnabled()) {
++        auto modesEqual = [](const QList<std::shared_ptr<OutputMode>> &a, const QList<std::shared_ptr<OutputMode>> &b) {
++            if (a.size() != b.size()) {
++                return false;
++            }
++            for (qsizetype i = 0; i < a.size(); ++i) {
++                const auto ma = std::static_pointer_cast<DrmConnectorMode>(a[i]);
++                const auto mb = std::static_pointer_cast<DrmConnectorMode>(b[i]);
++                if (!ma || !mb || !(*ma == *mb) || ma->flags() != mb->flags()) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        const bool modeListChanged = !modesEqual(oldModes, m_state.modes);
++
++        if (m_pipeline && m_pipeline->activeSeamlessMode() && m_activeSeamlessMode) {
++            std::shared_ptr<DrmConnectorMode> matched;
++            for (const auto &m : std::as_const(m_state.modes)) {
++                if (!m || m->isRemoved()) {
++                    continue;
++                }
++                const auto drmMode = std::static_pointer_cast<DrmConnectorMode>(m);
++                if (drmMode == m_activeSeamlessMode || *drmMode == *m_activeSeamlessMode) {
++                    matched = drmMode;
++                    break;
++                }
++            }
++            if (matched) {
++                m_activeSeamlessMode = matched;
++            } else {
++                const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++                if (m_pipeline && desiredMode && m_pipeline->testSeamlessMode(desiredMode)) {
++                    m_pipeline->setPendingSeamlessMode(desiredMode);
++                    if (m_renderLoop) {
++                        m_renderLoop->scheduleRepaint();
++                    }
++                } else {
++                    m_activeSeamlessMode = desiredMode;
++                    if (m_pipeline) {
++                        m_pipeline->resetSeamlessMode();
++                    }
++                    if (m_renderLoop && desiredMode) {
++                        m_renderLoop->setRefreshRate(desiredMode->refreshRate());
++                    }
++                }
++            }
++        }
++        if ((modeListChanged || m_seamlessModes.isEmpty()) && m_state.enabled && m_state.dpmsMode == DpmsMode::On) {
++            m_seamlessModesProbePending = true;
++        }
++    }
+ }
+ 
+ void DrmOutput::populateModes(State *next) const
+@@ -586,6 +649,11 @@ bool DrmOutput::queueChanges(const std::shared_ptr<OutputChangeSet> &props)
+ void DrmOutput::applyQueuedChanges(const std::shared_ptr<OutputChangeSet> &props)
+ {
+     Q_EMIT aboutToChange(props.get());
++    const bool modeChanged = m_nextState->currentMode != m_state.currentMode;
++    const bool becameActive = (!m_state.enabled && m_nextState->enabled)
++        || (m_state.dpmsMode != DpmsMode::On && m_nextState->dpmsMode == DpmsMode::On);
++    const bool hadSeamlessMode = m_pipeline->activeSeamlessMode() != nullptr;
++    const bool pipelineNeedsModeset = m_pipeline->needsModeset();
+     m_pipeline->applyPendingChanges();
+ 
+     tryKmsColorOffloading(*m_nextState);
+@@ -607,6 +675,21 @@ void DrmOutput::applyQueuedChanges(const std::shared_ptr<OutputChangeSet> &props
+     setState(*m_nextState);
+     m_nextState.reset();
+ 
++    const auto effectivePipelineMode = m_pipeline->activeSeamlessMode();
++    const bool seamlessWasReset = (hadSeamlessMode && !effectivePipelineMode) || pipelineNeedsModeset;
++    m_activeSeamlessMode = effectivePipelineMode
++        ? effectivePipelineMode
++        : std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++    if (isSeamlessModeSwitchEnabled()) {
++        if (!m_state.enabled || m_state.dpmsMode != DpmsMode::On) {
++            m_seamlessModes.clear();
++            m_seamlessModesProbePending = false;
++        } else if (modeChanged || becameActive || seamlessWasReset || m_seamlessModes.isEmpty()) {
++            m_seamlessModes.clear();
++            m_seamlessModesProbePending = true;
++        }
++    }
++
+     // allowSdrSoftwareBrightness, the brightness device or detectedDdcCi might change our capabilities
+     Information newInfo = m_information;
+     newInfo.capabilities = computeCapabilities();
+@@ -618,7 +701,10 @@ void DrmOutput::applyQueuedChanges(const std::shared_ptr<OutputChangeSet> &props
+         m_gpu->maybeModeset(nullptr, nullptr);
+     }
+ 
+-    m_renderLoop->setRefreshRate(refreshRate());
++    const auto activeMode = m_pipeline->effectiveMode();
++    if (m_renderLoop) {
++        m_renderLoop->setRefreshRate(activeMode ? activeMode->refreshRate() : refreshRate());
++    }
+ 
+     if (m_state.brightnessDevice && m_state.highDynamicRange && isInternal()) {
+         // This is usually not necessary with external monitors, as they default to 100% in HDR mode on their own,
+@@ -785,6 +871,211 @@ bool DrmOutput::needsShadowBuffer() const
+ void DrmOutput::removePipeline()
+ {
+     m_pipeline = nullptr;
++    m_seamlessModes.clear();
++    m_activeSeamlessMode.reset();
++    m_seamlessModesProbePending = false;
++}
++
++bool DrmOutput::isSeamlessModeSwitchEnabled()
++{
++    return s_enableSeamlessModeSwitch;
++}
++
++const QList<std::shared_ptr<DrmConnectorMode>> &DrmOutput::seamlessModes() const
++{
++    return m_seamlessModes;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmOutput::activeSeamlessMode() const
++{
++    if (m_activeSeamlessMode) {
++        return m_activeSeamlessMode;
++    }
++    return std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++}
++
++uint64_t DrmOutput::seamlessSwitchCount() const
++{
++    return m_seamlessSwitchCount;
++}
++
++uint64_t DrmOutput::seamlessSwitchFailureCount() const
++{
++    return m_seamlessSwitchFailureCount;
++}
++
++uint64_t DrmOutput::seamlessProbeCount() const
++{
++    return m_seamlessProbeCount;
++}
++
++void DrmOutput::maybeProbeSeamlessModes()
++{
++    if (!isSeamlessModeSwitchEnabled() || !m_seamlessModesProbePending) {
++        return;
++    }
++    if (!m_pipeline || !m_gpu->atomicModeSetting() || !m_gpu->isActive() || m_lease) {
++        return;
++    }
++    if (m_gpu->needsModeset() || !m_pipeline->activePending() || !m_state.enabled || m_state.dpmsMode != DpmsMode::On) {
++        return;
++    }
++    if (!m_pipeline->crtc() || !m_pipeline->crtc()->modeId.isValid()) {
++        return;
++    }
++
++    m_seamlessModesProbePending = false;
++    m_seamlessProbeCount++;
++
++    const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++    if (!desiredMode || !desiredMode->nativeMode() || !desiredMode->blob()) {
++        m_seamlessModes.clear();
++        return;
++    }
++
++    constexpr uint32_t scanFlagMask = DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN | DRM_MODE_FLAG_3D_MASK;
++    const uint32_t desiredScanFlags = desiredMode->nativeMode()->flags & scanFlagMask;
++
++    QList<std::shared_ptr<DrmConnectorMode>> probed;
++    probed.append(desiredMode);
++
++    for (const auto &outputMode : std::as_const(m_state.modes)) {
++        if (!outputMode || outputMode->isRemoved()) {
++            continue;
++        }
++        const auto candidate = std::static_pointer_cast<DrmConnectorMode>(outputMode);
++        if (!candidate || !candidate->nativeMode() || candidate->size() != desiredMode->size()) {
++            continue;
++        }
++        if ((candidate->nativeMode()->flags & scanFlagMask) != desiredScanFlags) {
++            continue;
++        }
++        const bool alreadyAdded = std::ranges::any_of(probed, [&candidate](const auto &existing) {
++            return existing == candidate || *existing == *candidate;
++        });
++        if (alreadyAdded) {
++            continue;
++        }
++        if (m_pipeline->testSeamlessMode(candidate)) {
++            probed.append(candidate);
++        }
++    }
++
++    std::ranges::sort(probed, [](const auto &a, const auto &b) {
++        return a->refreshRate() > b->refreshRate();
++    });
++    m_seamlessModes = std::move(probed);
++    if (!m_activeSeamlessMode) {
++        m_activeSeamlessMode = desiredMode;
++    }
++
++    QList<uint32_t> rates;
++    rates.reserve(m_seamlessModes.size());
++    for (const auto &m : std::as_const(m_seamlessModes)) {
++        rates.append(m->refreshRate());
++    }
++    qCInfo(KWIN_DRM) << "Seamless mode probe on" << name()
++                     << desiredMode->size() << "desired:" << desiredMode->refreshRate()
++                     << "mHz -> reachable:" << rates;
++}
++
++bool DrmOutput::setActiveSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode)
++{
++    if (!isSeamlessModeSwitchEnabled()) {
++        return false;
++    }
++    if (!m_pipeline || !m_gpu->atomicModeSetting() || !m_gpu->isActive() || m_lease
++        || m_gpu->needsModeset() || !m_pipeline->activePending()
++        || !m_state.enabled || m_state.dpmsMode != DpmsMode::On) {
++        m_seamlessSwitchFailureCount++;
++        return false;
++    }
++
++    const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++    const auto targetMode = mode ? mode : desiredMode;
++    if (!targetMode) {
++        m_seamlessSwitchFailureCount++;
++        return false;
++    }
++
++    const auto it = std::ranges::find_if(m_seamlessModes, [&targetMode](const auto &m) {
++        return m == targetMode || *m == *targetMode;
++    });
++    if (it == m_seamlessModes.end()) {
++        qCWarning(KWIN_DRM) << "Rejecting seamless mode switch on" << name()
++                            << "to unprobed mode" << targetMode->size() << targetMode->refreshRate() << "mHz";
++        m_seamlessSwitchFailureCount++;
++        return false;
++    }
++    const auto canonicalTarget = *it;
++
++    const auto pending = m_pipeline->pendingSeamlessMode();
++    const auto inFlight = m_pipeline->inFlightSeamlessMode();
++    const auto currentEffective = pending ? pending : (inFlight ? inFlight : activeSeamlessMode());
++    if (currentEffective && *currentEffective == *canonicalTarget) {
++        return true;
++    }
++
++    int ioctlErr = 0;
++    if (!m_pipeline->testSeamlessMode(canonicalTarget, &ioctlErr)) {
++        qCWarning(KWIN_DRM) << "Atomic TEST_ONLY (no ALLOW_MODESET) rejected seamless mode switch on" << name()
++                            << "to" << canonicalTarget->refreshRate() << "mHz:"
++                            << (ioctlErr ? strerror(ioctlErr) : "precondition failed");
++        m_seamlessSwitchFailureCount++;
++        return false;
++    }
++
++    m_pipeline->setPendingSeamlessMode(canonicalTarget);
++    if (m_renderLoop) {
++        m_renderLoop->scheduleRepaint();
++    }
++    return true;
++}
++
++void DrmOutput::seamlessModeApplied(const std::shared_ptr<DrmConnectorMode> &mode)
++{
++    if (!mode) {
++        return;
++    }
++    m_activeSeamlessMode = mode;
++    m_seamlessSwitchCount++;
++    if (m_renderLoop) {
++        m_renderLoop->setRefreshRate(mode->refreshRate());
++    }
++}
++
++void DrmOutput::seamlessModeFailed()
++{
++    m_seamlessSwitchFailureCount++;
++}
++
++void DrmOutput::handleSessionAwoke()
++{
++    if (!isSeamlessModeSwitchEnabled() || !m_pipeline || !m_gpu->atomicModeSetting() || m_lease) {
++        return;
++    }
++    if (!m_state.enabled || m_state.dpmsMode != DpmsMode::On) {
++        return;
++    }
++    const auto desiredMode = std::static_pointer_cast<DrmConnectorMode>(m_state.currentMode);
++    m_seamlessModesProbePending = true;
++    const auto pending = m_pipeline->pendingSeamlessMode();
++    const auto inFlight = m_pipeline->inFlightSeamlessMode();
++    const auto currentEffective = pending ? pending : (inFlight ? inFlight : activeSeamlessMode());
++    if (desiredMode && currentEffective && !(*currentEffective == *desiredMode)) {
++        if (m_pipeline->testSeamlessMode(desiredMode)) {
++            m_pipeline->setPendingSeamlessMode(desiredMode);
++            if (m_renderLoop) {
++                m_renderLoop->scheduleRepaint();
++            }
++        } else {
++            m_activeSeamlessMode = desiredMode;
++            m_pipeline->resetSeamlessMode();
++            if (m_renderLoop) {
++                m_renderLoop->setRefreshRate(desiredMode->refreshRate());
++            }
++        }
++    }
+ }
+ 
+ void DrmOutput::setAutoRotateAvailable(bool isAvailable)
+diff --git a/src/backends/drm/drm_output.h b/src/backends/drm/drm_output.h
+index 024b4f4..b72d976 100644
+--- a/src/backends/drm/drm_output.h
++++ b/src/backends/drm/drm_output.h
+@@ -26,6 +26,7 @@ namespace KWin
+ {
+ 
+ class DrmConnector;
++class DrmConnectorMode;
+ class DrmGpu;
+ class DrmPipeline;
+ class DumbSwapchain;
+@@ -71,6 +72,19 @@ public:
+     void removePipeline();
+     void maybeUpdateDpmsState();
+ 
++    static bool isSeamlessModeSwitchEnabled();
++    const QList<std::shared_ptr<DrmConnectorMode>> &seamlessModes() const;
++    std::shared_ptr<DrmConnectorMode> activeSeamlessMode() const;
++    bool setActiveSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode);
++    uint64_t seamlessSwitchCount() const;
++    uint64_t seamlessSwitchFailureCount() const;
++    uint64_t seamlessProbeCount() const;
++
++    void maybeProbeSeamlessModes();
++    void seamlessModeApplied(const std::shared_ptr<DrmConnectorMode> &mode);
++    void seamlessModeFailed();
++    void handleSessionAwoke();
++
+     const State &nextState() const;
+ 
+ private:
+@@ -98,6 +112,13 @@ private:
+     bool m_autoBrightnessAvailable = false;
+ 
+     std::optional<State> m_nextState;
++
++    QList<std::shared_ptr<DrmConnectorMode>> m_seamlessModes;
++    std::shared_ptr<DrmConnectorMode> m_activeSeamlessMode;
++    bool m_seamlessModesProbePending = false;
++    uint64_t m_seamlessSwitchCount = 0;
++    uint64_t m_seamlessSwitchFailureCount = 0;
++    uint64_t m_seamlessProbeCount = 0;
+ };
+ 
+ }
+diff --git a/src/backends/drm/drm_pipeline.cpp b/src/backends/drm/drm_pipeline.cpp
+index d170c81..ea5b081 100644
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -84,8 +84,28 @@ DrmPipeline::Error DrmPipeline::present(const QList<OutputLayer *> &layersToUpda
+                 return err;
+             }
+         }
+-        if (m_pending.needsModesetProperties && !prepareAtomicModeset(partialUpdate.get())) {
+-            return Error::InvalidArguments;
++        std::shared_ptr<DrmConnectorMode> submittedSeamlessMode;
++        if (m_pending.needsModesetProperties) {
++            if (!prepareAtomicModeset(partialUpdate.get())) {
++                return Error::InvalidArguments;
++            }
++            m_pendingSeamlessMode.reset();
++        } else if (m_pendingSeamlessMode) {
++            const auto blob = m_pendingSeamlessMode->blob();
++            if (!blob || !m_pending.crtc->modeId.isValid()) {
++                m_pendingSeamlessMode.reset();
++                if (m_output) {
++                    m_output->seamlessModeFailed();
++                }
++                return Error::InvalidArguments;
++            }
++            submittedSeamlessMode = m_pendingSeamlessMode;
++            partialUpdate->addBlob(m_pending.crtc->modeId, blob);
++            partialUpdate->setSeamlessMode(submittedSeamlessMode, m_seamlessGeneration);
++        }
++        if (submittedSeamlessMode) {
++            m_inFlightSeamlessMode = submittedSeamlessMode;
++            m_pendingSeamlessMode.reset();
+         }
+         m_next.needsModesetProperties = m_pending.needsModesetProperties = false;
+         m_commitThread->addCommit(std::move(partialUpdate));
+@@ -195,6 +215,14 @@ DrmPipeline::Error DrmPipeline::prepareAtomicCommit(DrmAtomicCommit *commit, Com
+             if (!prepareAtomicModeset(commit)) {
+                 return Error::InvalidArguments;
+             }
++        } else if (mode == CommitMode::Test && frame && m_pendingSeamlessMode) {
++            // Only attach pending seamless MODE_ID during real frame presentation tests,
++            // never during unrelated CommitMode::Test calls (presentAsync / color offloading).
++            const auto blob = m_pendingSeamlessMode->blob();
++            if (!blob || !m_pending.crtc->modeId.isValid()) {
++                return Error::InvalidArguments;
++            }
++            commit->addBlob(m_pending.crtc->modeId, blob);
+         }
+     } else {
+         prepareAtomicDisable(commit);
+@@ -541,10 +569,98 @@ bool DrmPipeline::presentAsync(OutputLayer *layer, std::optional<std::chrono::na
+ 
+ void DrmPipeline::applyPendingChanges()
+ {
++    const bool resetSeamless = m_pending.needsModesetProperties
++        || m_pending.needsModeset
++        || m_pending.mode != m_next.mode
++        || m_pending.crtc != m_next.crtc
++        || !m_pending.active
++        || !m_pending.enabled;
+     m_next = m_pending;
+-    m_commitThread->setModeInfo(m_pending.mode->refreshRate(), m_pending.mode->vblankTime());
+-    m_output->renderLoop()->setPresentationSafetyMargin(m_commitThread->safetyMargin());
+-    m_output->renderLoop()->setRefreshRate(m_pending.mode->refreshRate());
++    if (resetSeamless) {
++        resetSeamlessMode();
++    }
++    const auto activeMode = effectiveMode();
++    if (activeMode) {
++        m_commitThread->setModeInfo(activeMode->refreshRate(), activeMode->vblankTime());
++        if (m_output && m_output->renderLoop()) {
++            m_output->renderLoop()->setPresentationSafetyMargin(m_commitThread->safetyMargin());
++            m_output->renderLoop()->setRefreshRate(activeMode->refreshRate());
++        }
++    }
++}
++
++bool DrmPipeline::testSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode, int *errorOut)
++{
++    if (errorOut) {
++        *errorOut = 0;
++    }
++    if (!gpu()->atomicModeSetting() || !activePending() || needsModeset() || !m_pending.crtc || !m_pending.crtc->modeId.isValid() || !mode) {
++        return false;
++    }
++    const auto blob = mode->blob();
++    if (!blob) {
++        return false;
++    }
++    DrmAtomicCommit commit(QList<DrmPipeline *>{this});
++    commit.addBlob(m_pending.crtc->modeId, blob);
++    errno = 0;
++    const bool ok = commit.test();
++    if (!ok && errorOut) {
++        *errorOut = errno;
++    }
++    return ok;
++}
++
++void DrmPipeline::setPendingSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode)
++{
++    m_pendingSeamlessMode = mode;
++}
++
++void DrmPipeline::resetSeamlessMode()
++{
++    m_activeSeamlessMode.reset();
++    m_pendingSeamlessMode.reset();
++    m_inFlightSeamlessMode.reset();
++    m_seamlessGeneration++;
++    if (m_commitThread && m_pending.mode) {
++        m_commitThread->setModeInfo(m_pending.mode->refreshRate(), m_pending.mode->vblankTime());
++    }
++    if (m_output && m_output->renderLoop() && m_commitThread) {
++        m_output->renderLoop()->setPresentationSafetyMargin(m_commitThread->safetyMargin());
++    }
++}
++
++std::shared_ptr<DrmConnectorMode> DrmPipeline::pendingSeamlessMode() const
++{
++    return m_pendingSeamlessMode;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmPipeline::inFlightSeamlessMode() const
++{
++    return m_inFlightSeamlessMode;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmPipeline::activeSeamlessMode() const
++{
++    return m_activeSeamlessMode;
++}
++
++std::shared_ptr<DrmConnectorMode> DrmPipeline::effectiveMode() const
++{
++    return m_activeSeamlessMode ? m_activeSeamlessMode : m_pending.mode;
++}
++
++void DrmPipeline::seamlessModeCommitFailed(const std::shared_ptr<DrmConnectorMode> &mode, uint64_t seamlessGeneration)
++{
++    if (seamlessGeneration != m_seamlessGeneration) {
++        return;
++    }
++    if (m_inFlightSeamlessMode && mode && (*m_inFlightSeamlessMode == *mode)) {
++        m_inFlightSeamlessMode.reset();
++    }
++    if (m_output) {
++        m_output->seamlessModeFailed();
++    }
+ }
+ 
+ DrmConnector *DrmPipeline::connector() const
+@@ -557,13 +673,27 @@ DrmGpu *DrmPipeline::gpu() const
+     return m_connector->gpu();
+ }
+ 
+-void DrmPipeline::pageFlipped(std::chrono::nanoseconds timestamp)
++void DrmPipeline::pageFlipped(std::chrono::nanoseconds timestamp,
++                              const std::shared_ptr<DrmConnectorMode> &appliedSeamlessMode,
++                              uint64_t seamlessGeneration)
+ {
++    const bool applySeamless = appliedSeamlessMode && seamlessGeneration == m_seamlessGeneration;
++    if (applySeamless) {
++        m_activeSeamlessMode = appliedSeamlessMode;
++        if (m_inFlightSeamlessMode && *m_inFlightSeamlessMode == *appliedSeamlessMode) {
++            m_inFlightSeamlessMode.reset();
++        }
++        m_commitThread->setModeInfo(appliedSeamlessMode->refreshRate(), appliedSeamlessMode->vblankTime());
++    }
+     RenderLoopPrivate::get(m_output->renderLoop())->notifyVblank(timestamp);
+     m_commitThread->pageFlipped(timestamp);
+     // the commit thread adjusts the safety margin on every commit
+     m_output->renderLoop()->setPresentationSafetyMargin(m_commitThread->safetyMargin());
++    if (applySeamless) {
++        m_output->seamlessModeApplied(appliedSeamlessMode);
++    }
+     m_output->maybeUpdateDpmsState();
++    m_output->maybeProbeSeamlessModes();
+     if (gpu()->needsModeset()) {
+         gpu()->maybeModeset(nullptr, nullptr);
+     }
+diff --git a/src/backends/drm/drm_pipeline.h b/src/backends/drm/drm_pipeline.h
+index 9e0ccd8..9a895fb 100644
+--- a/src/backends/drm/drm_pipeline.h
++++ b/src/backends/drm/drm_pipeline.h
+@@ -72,7 +72,10 @@ public:
+     DrmConnector *connector() const;
+     DrmGpu *gpu() const;
+ 
+-    void pageFlipped(std::chrono::nanoseconds timestamp);
++    void pageFlipped(std::chrono::nanoseconds timestamp,
++                     const std::shared_ptr<DrmConnectorMode> &appliedSeamlessMode = nullptr,
++                     uint64_t seamlessGeneration = 0);
++    void seamlessModeCommitFailed(const std::shared_ptr<DrmConnectorMode> &mode, uint64_t seamlessGeneration);
+     bool modesetPresentPending() const;
+     void resetModesetPresentPending();
+     DrmCommitThread *commitThread() const;
+@@ -97,6 +100,13 @@ public:
+ 
+     void setCrtc(DrmCrtc *crtc);
+     void setMode(const std::shared_ptr<DrmConnectorMode> &mode);
++    bool testSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode, int *errorOut = nullptr);
++    void setPendingSeamlessMode(const std::shared_ptr<DrmConnectorMode> &mode);
++    void resetSeamlessMode();
++    std::shared_ptr<DrmConnectorMode> pendingSeamlessMode() const;
++    std::shared_ptr<DrmConnectorMode> inFlightSeamlessMode() const;
++    std::shared_ptr<DrmConnectorMode> activeSeamlessMode() const;
++    std::shared_ptr<DrmConnectorMode> effectiveMode() const;
+     void setActive(bool active);
+     void setEnable(bool enable);
+     void setPresentationMode(PresentationMode mode);
+@@ -171,6 +181,11 @@ private:
+     // the state that will be applied at the next real atomic commit
+     State m_next;
+ 
++    std::shared_ptr<DrmConnectorMode> m_activeSeamlessMode;
++    std::shared_ptr<DrmConnectorMode> m_pendingSeamlessMode;
++    std::shared_ptr<DrmConnectorMode> m_inFlightSeamlessMode;
++    uint64_t m_seamlessGeneration = 0;
++
+     std::unique_ptr<DrmCommitThread> m_commitThread;
+ };
+ 
+diff --git a/src/compositor.cpp b/src/compositor.cpp
+index 8e1350f..2c6046b 100644
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -631,7 +631,8 @@ void Compositor::composite(RenderLoop *renderLoop)
+     }
+ 
+     auto totalTimeQuery = std::make_unique<CpuRenderTimeQuery>();
+-    auto frame = std::make_shared<OutputFrame>(renderLoop, std::chrono::nanoseconds(1'000'000'000'000 / output->refreshRate()));
++    const uint32_t effectiveRefreshRate = renderLoop->refreshRate() > 0 ? uint32_t(renderLoop->refreshRate()) : output->refreshRate();
++    auto frame = std::make_shared<OutputFrame>(renderLoop, std::chrono::nanoseconds(1'000'000'000'000ull / effectiveRefreshRate));
+     std::optional<double> desiredArtificalHdrHeadroom;
+ 
+     // brightness animations should be skipped when
