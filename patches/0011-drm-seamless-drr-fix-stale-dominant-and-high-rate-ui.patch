@@ -1,0 +1,300 @@
+From: Crisping2536 <Crisping2536@proton.me>
+Date: Fri, 1 Jan 2027 17:25:00 +0000
+Subject: [PATCH] drm/drr: clear stale dominantVideoId and reject high-rate non-video UI animations
+
+1. Unconditionally update st.dominantVideoId = bestDominantId in
+   evaluateOutput() so dropping below dominant-video criteria clears
+   hasDominantVideo immediately instead of latching until kTrackPruneNs
+   (3.5 s unseen), preventing sticky Reason::Hold and stuck CABC video mode.
+2. Add Reason::ContentActive ("CONTENT_ACTIVE") for non-dominant active
+   surfaces, cap non-explicit (non-overlay, non-ContentType::Video)
+   dominant video cadence at <= 65.0 Hz using the 2.0 s clean_span rate or
+   medianRateHz (fail-closed, zero 60p 4-interval jitter flapping), and
+   trigger a one-shot max-rate ProbeBoost (probedAtMaxRate) before
+   promoting a non-explicit surface observed while runningBelowDesired.
+3. Gate anyDeferDownshift on isDominantVideo and decouple hasConfidentVideo
+   from bestReason via dominantVideoVoted so higher-rate ContentActive or
+   Typing votes cannot let auxiliary layers hijack Hold.
+
+--- a/src/backends/drm/drm_seamless_drr.cpp
++++ b/src/backends/drm/drm_seamless_drr.cpp
+@@ -59,6 +59,8 @@
+ constexpr int64_t kActiveDominantFreshNs = 450 * kNsPerMs;
+ constexpr int64_t kMidLayerSustainNs = 300 * kNsPerMs;
+ constexpr int64_t kMaxNonExplicitVideoSpanNs = 450 * kNsPerMs;
++constexpr int64_t kMinNonExplicitVideoSpanNs = 48 * kNsPerMs;
++constexpr double kMaxNonExplicitVideoHz = 65.0;
+ 
+ constexpr size_t kMaxSamplesPerTrack = 240;
+ constexpr size_t kMinNonExplicitVideoSamples = 5;
+@@ -644,6 +646,12 @@
+         if (hadIdleGap && !isExplicitVideo && !isCurrentDominant) {
+             tr.samples.clear();
+             tr.multiCommitStreak = 0;
++            tr.probedAtMaxRate = false;
++        } else if (!hasDominantGeom && !isExplicitVideo && !isCurrentDominant) {
++            tr.probedAtMaxRate = false;
++        }
++        if (!runningBelowDesired && hasDominantGeom) {
++            tr.probedAtMaxRate = true;
+         }
+ 
+         tr.lastContentSeq = snap.contentUpdateSeq;
+@@ -687,28 +695,7 @@
+             tr.multiCommitStreak = 0;
+         }
+ 
+-        const auto hasVideoLikeNonExplicitCadence = [&]() -> bool {
+-            if (tr.lastUpdateNs <= tr.activeSinceNs || (tr.lastUpdateNs - tr.activeSinceNs) < kMidLayerSustainNs) {
+-                return false;
+-            }
+-            if (tr.samples.size() < kMinNonExplicitVideoSamples) {
+-                return false;
+-            }
+-            const size_t firstIdx = tr.samples.size() - kMinNonExplicitVideoSamples;
+-            const int64_t newestTs = tr.samples.back().tsNs;
+-            const int64_t fifthTs = tr.samples[firstIdx].tsNs;
+-            if (newestTs <= fifthTs) {
+-                return false;
+-            }
+-            for (size_t i = firstIdx + 1; i < tr.samples.size(); ++i) {
+-                if (tr.samples[i].breakBefore) {
+-                    return false;
+-                }
+-            }
+-            return (newestTs - fifthTs) <= kMaxNonExplicitVideoSpanNs;
+-        };
+-
+-        const bool isSustainedNonExplicit = hasDominantGeom && hasVideoLikeNonExplicitCadence();
++        const bool isSustainedNonExplicit = hasDominantGeom && hasVideoLikeNonExplicitCadence(tr, /*checkMinSpan=*/true);
+         const bool otherStableDominantActive = !isCurrentDominant && hasActiveStableDominantVideo(st, nowNs);
+         const bool probeEligible = isExplicitVideo
+             || (hasDominantGeom && isCurrentDominant)
+@@ -722,19 +709,25 @@
+             && st.dominantVideoId != 0
+             && st.dominantVideoId != snap.drrSurfaceId;
+         const bool multiCommitBurst = (tr.multiCommitStreak >= 2);
++        const bool unprobedNonExplicit = !isExplicitVideo
++            && isSustainedNonExplicit
++            && st.dominantVideoId == 0
++            && !tr.probedAtMaxRate;
+ 
+         if (runningBelowDesired && nowNs >= st.probeBoostDeadlineNs && probeEligible
+-            && (bufferSizeChanged || resumedAfterGap || swappedDominantSurface || multiCommitBurst)) {
++            && (bufferSizeChanged || resumedAfterGap || swappedDominantSurface || multiCommitBurst || unprobedNonExplicit)) {
+             st.probeBoostDeadlineNs = std::max(st.probeBoostDeadlineNs, nowNs + kProbeBoostHoldNs);
+             st.probeBoostCount++;
+             tr.multiCommitStreak = 0;
+             tr.samples.clear();
++            tr.probedAtMaxRate = true;
+             qCDebug(KWIN_DRM) << "Seamless DRR probe boost on" << output->name()
+                               << "surface" << snap.drrSurfaceId
+                               << "sizeChanged=" << bufferSizeChanged
+                               << "gap=" << resumedAfterGap
+                               << "swapped=" << swappedDominantSurface
+-                              << "multiCommit=" << multiCommitBurst;
++                              << "multiCommit=" << multiCommitBurst
++                              << "unprobedNonExplicit=" << unprobedNonExplicit;
+         }
+     }
+ 
+@@ -834,7 +827,10 @@
+         if (!mode) {
+             return;
+         }
+-        if (!bestMode || mode->refreshRate() > bestMode->refreshRate()) {
++        if (!bestMode || mode->refreshRate() > bestMode->refreshRate()
++            || (mode->refreshRate() == bestMode->refreshRate()
++                && reason == Reason::VideoMatch
++                && bestReason == Reason::ContentActive)) {
+             bestMode = mode;
+             bestReason = reason;
+         }
+@@ -863,6 +859,7 @@
+     bool dominantContentHold = false;
+     bool auxContentHold = false;
+     bool anyDeferDownshift = false;
++    bool dominantVideoVoted = false;
+     uint64_t bestDominantId = 0;
+     double bestDominantScore = -1.0;
+     double dominantRateHz = 0.0;
+@@ -870,6 +867,8 @@
+     double dominantDamageRatio = 0.0;
+     bool dominantIsOverlay = false;
+ 
++    const bool runningBelowDesired = (desiredMHz > 0 && currentMHz > 0 && currentMHz < desiredMHz);
++
+     for (const auto &[surfId, tr] : st.tracks) {
+         if (tr.lastUpdateNs <= 0 || (nowNs - tr.lastUpdateNs) > kActiveContentTimeoutNs) {
+             continue;
+@@ -880,23 +879,13 @@
+         const int64_t sustainedSpanNs = std::max<int64_t>(0, tr.lastUpdateNs - tr.activeSinceNs);
+         const bool isSustained = (sustainedSpanNs >= kMidLayerSustainNs);
+ 
+-        bool hasVideoLikeCadence = false;
+-        if (isSustained && tr.samples.size() >= kMinNonExplicitVideoSamples) {
+-            const size_t firstIdx = tr.samples.size() - kMinNonExplicitVideoSamples;
+-            const int64_t newestTs = tr.samples.back().tsNs;
+-            const int64_t fifthTs = tr.samples[firstIdx].tsNs;
+-            bool contiguous = (newestTs > fifthTs) && ((newestTs - fifthTs) <= kMaxNonExplicitVideoSpanNs);
+-            for (size_t i = firstIdx + 1; contiguous && i < tr.samples.size(); ++i) {
+-                if (tr.samples[i].breakBefore) {
+-                    contiguous = false;
+-                }
+-            }
+-            hasVideoLikeCadence = contiguous;
+-        }
+-
+-        const bool isDominantVideo = isExplicitVideo || (hasDominantGeom && hasVideoLikeCadence);
+-
+-        const CleanSpanResult cs = computeCleanSpan(tr.samples, nowNs, kCadenceWindowNs, isDominantVideo);
++        const bool hasVideoLikeCadence = hasVideoLikeNonExplicitCadence(tr, /*checkMinSpan=*/false);
++        const CleanSpanResult cs = computeCleanSpan(tr.samples, nowNs, kCadenceWindowNs, isExplicitVideo || hasDominantGeom);
++        const double nonExplicitRateHz = cs.valid ? cs.rateHz : cs.medianRateHz;
++        const bool withinNonExplicitVideoRate = (nonExplicitRateHz > 0.0 && nonExplicitRateHz <= kMaxNonExplicitVideoHz);
++        const bool nonExplicitRateVerified = !runningBelowDesired || tr.probedAtMaxRate;
++        const bool isDominantVideo = isExplicitVideo
++            || (hasDominantGeom && hasVideoLikeCadence && withinNonExplicitVideoRate && nonExplicitRateVerified);
+ 
+         // Filter tiny low-frequency updates (e.g., VS Code 2 Hz / 0.0035% cursor blink).
+         if (!isDominantVideo && tr.lastDamageAreaRatio < kTinyDamageAreaRatio) {
+@@ -937,6 +926,9 @@
+             bool dummyHold = false;
+             auto mode = selectModeForRate(modes, desiredMHz, explicitHz, currentMHz, tr.samples, nowNs, dummyHold);
+             applyVote(mode, Reason::VideoMatch);
++            if (isDominantVideo && mode) {
++                dominantVideoVoted = true;
++            }
+             continue;
+         }
+ 
+@@ -948,7 +940,7 @@
+             }
+             continue;
+         }
+-        if (cs.deferDownshift) {
++        if (isDominantVideo && cs.deferDownshift) {
+             anyDeferDownshift = true;
+         }
+ 
+@@ -961,19 +953,19 @@
+                 auxContentHold = true;
+             }
+         } else {
+-            applyVote(mode, Reason::VideoMatch);
++            applyVote(mode, isDominantVideo ? Reason::VideoMatch : Reason::ContentActive);
++            if (isDominantVideo && mode) {
++                dominantVideoVoted = true;
++            }
+         }
+     }
+ 
+     const bool hasConfidentVideo = (bestDominantId != 0)
+         && (dominantValidRatio >= kMinValidRatio)
+-        && bestMode
+-        && (bestReason == Reason::VideoMatch);
++        && dominantVideoVoted;
+     const bool anyContentHold = dominantContentHold || (!hasConfidentVideo && auxContentHold);
+ 
+-    if (bestDominantId != 0) {
+-        st.dominantVideoId = bestDominantId;
+-    }
++    st.dominantVideoId = bestDominantId;
+     st.lastDominantRateHz = dominantRateHz;
+     st.lastDominantValidRatio = dominantValidRatio;
+     st.lastDominantDamageRatio = dominantDamageRatio;
+@@ -1058,10 +1050,6 @@
+         && (effectiveOutputRefreshMHz(output) == lowestMode->refreshRate())
+         && (nextDeadlineNs == 0);
+ 
+-    if (chosenReason == Reason::Idle && bestDominantId == 0) {
+-        st.dominantVideoId = 0;
+-    }
+-
+     if (settledInIdle) {
+         stopTimer(st);
+     } else if (nextDeadlineNs > nowNs) {
+@@ -1116,6 +1104,32 @@
+     return st.lastDominantRateHz > 0.0 && st.lastDominantValidRatio >= kMinValidRatio;
+ }
+ 
++bool DrmSeamlessDrrController::hasVideoLikeNonExplicitCadence(const SurfaceTrack &tr, bool checkMinSpan)
++{
++    if (tr.lastUpdateNs <= tr.activeSinceNs || (tr.lastUpdateNs - tr.activeSinceNs) < kMidLayerSustainNs) {
++        return false;
++    }
++    if (tr.samples.size() < kMinNonExplicitVideoSamples) {
++        return false;
++    }
++    const size_t firstIdx = tr.samples.size() - kMinNonExplicitVideoSamples;
++    const int64_t newestTs = tr.samples.back().tsNs;
++    const int64_t fifthTs = tr.samples[firstIdx].tsNs;
++    if (newestTs <= fifthTs) {
++        return false;
++    }
++    const int64_t spanNs = newestTs - fifthTs;
++    if (spanNs > kMaxNonExplicitVideoSpanNs || (checkMinSpan && spanNs < kMinNonExplicitVideoSpanNs)) {
++        return false;
++    }
++    for (size_t i = firstIdx + 1; i < tr.samples.size(); ++i) {
++        if (tr.samples[i].breakBefore) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void DrmSeamlessDrrController::maybeEmitOutputState(OutputState &st)
+ {
+     if (!st.output) {
+@@ -1230,6 +1244,7 @@
+         res.hold = true;
+         return res;
+     }
++    res.medianRateHz = static_cast<double>(kNsPerSec) / med;
+ 
+     const double lowCut = kOutlierLowFactor * med;
+     const double highCut = kOutlierHighFactor * med;
+@@ -1461,6 +1476,8 @@
+         return QStringLiteral("HOLD");
+     case Reason::Idle:
+         return QStringLiteral("IDLE");
++    case Reason::ContentActive:
++        return QStringLiteral("CONTENT_ACTIVE");
+     }
+     return QStringLiteral("UNKNOWN");
+ }
+--- a/src/backends/drm/drm_seamless_drr.h
++++ b/src/backends/drm/drm_seamless_drr.h
+@@ -46,6 +46,7 @@
+         VideoMatch,
+         Hold,
+         Idle,
++        ContentActive,
+     };
+ 
+     explicit DrmSeamlessDrrController(QObject *parent = nullptr);
+@@ -86,6 +87,7 @@
+         double lastDamageAreaRatio = 0.0;
+         bool lastIsHardwareOverlay = false;
+         bool lastIsVideoContentType = false;
++        bool probedAtMaxRate = false;
+         std::optional<uint32_t> explicitFrameRateMHz;
+         std::deque<CadenceSample> samples;
+     };
+@@ -95,6 +97,7 @@
+         bool hold = false;
+         bool deferDownshift = false;
+         double rateHz = 0.0;
++        double medianRateHz = 0.0;
+         double validRatio = 0.0;
+         int validCount = 0;
+     };
+@@ -191,6 +194,7 @@
+     void emitRemovedOutputState(const QString &outputName);
+     static bool isOutputDpmsOn(const DrmOutput *output);
+     static bool hasActiveStableDominantVideo(const OutputState &st, int64_t nowNs);
++    static bool hasVideoLikeNonExplicitCadence(const SurfaceTrack &tr, bool checkMinSpan);
+ 
+     static int64_t monotonicNowNs();
+     static CleanSpanResult computeCleanSpan(const std::deque<CadenceSample> &samples,

@@ -35,6 +35,11 @@ Minimal KWin `6.6.7` quilt patch series for OnePlus Pad 2 Pro (`erhai` / SM8750,
    - Adds committed `currentMHz` and `targetMHz` (`uint32_t` / D-Bus `u`, `0`/`0` on `REMOVED`) to `LastEmittedScene` and `drrStateChanged` `a{sv}` via `committedOutputRefreshMHz()`, and emits from `onSeamlessModeApplied()` so same-reason and post-cooldown transitions converge without atomic-commit-failure desync.
    - Decouples `kDownshiftCooldownNs` (`2000 ms`, kept for video/non-IDLE downshifts) from `Reason::Idle` (`kIdleDownshiftCooldownNs=700 ms`) and tightens desktop hold/grace timers (`kInputMaxHoldNs=900 ms`, `kTypingHoldNs=900 ms`, `kActiveContentTimeoutNs=950 ms`, `kIdleGraceNs=1100 ms`).
 
+9. `patches/0011-drm-seamless-drr-fix-stale-dominant-and-high-rate-ui.patch` (`src/backends/drm/drm_seamless_drr.{h,cpp}`):
+   - Unconditionally assigns `st.dominantVideoId = bestDominantId` in `evaluateOutput()` (removing the redundant `Reason::Idle`-only clear) so dropping below dominant-video criteria immediately clears `hasDominantVideo` instead of latching until `kTrackPruneNs` (3.5 s unseen), eliminating sticky `Reason::Hold` and stuck CABC `video` mode.
+   - Adds `Reason::ContentActive` (`"CONTENT_ACTIVE"`, appended after `Idle`) for non-dominant active surfaces, caps non-explicit (non-overlay, non-`ContentType::Video`) dominant video cadence at `<= 65.0 Hz` via the 2.0 s `computeCleanSpan` `rateHz`/`medianRateHz` (fail-closed, zero 60p 4-interval jitter flapping), and runs a one-shot max-rate `ProbeBoost` (`probedAtMaxRate`) before promoting non-explicit surfaces seen while `runningBelowDesired` (preventing 60/30 Hz vsync-paced browser WebApp streaming from misclassifying as video).
+   - Gates `anyDeferDownshift` on `isDominantVideo` and decouples `hasConfidentVideo` from `bestReason` via `dominantVideoVoted` so higher-rate `CONTENT_ACTIVE` or `TYPING` votes cannot let auxiliary layers hijack `HOLD`.
+
 ## Runtime Configuration (`+erhai5` Production)
 
 ```ini
@@ -77,3 +82,9 @@ When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto
     - Zero-input `30p -> 60p` autoplay: `29999 mHz (VIDEO_MATCH)` -> `PROBE_BOOST (119996 mHz)` -> `59998 mHz (VIDEO_MATCH)`.
     - `drrStateChanged` emits `uint32` `currentMHz`/`targetMHz` (honest in-flight -> applied convergence in `~17–29 ms`); desktop `120 ms` nudge & `1200 ms` motion return cleanly to `29999 mHz IDLE` in **`920.5 ms` / `924.0 ms`**; static 15 s IDLE `timerActive=false`, `0` signals, `erhai-rr-core` `0` context switches, `erhai-cabc-drr` `0` wakeups.
     - DPMS off->on recovery clean; `dmesg` `0` new display/audio errors; `intf:1/2` underrun `0/0`; PipeWire `erhai-speaker-rotation-input=1.00`.
+- **DRR Stale Dominant Clear & High-Rate Browser UI Rejection (`+erhai8`, `v6.6.7-erhai8`)**:
+  - Verified live on `pad-linux` (`kwin-wayland` `4:6.6.7-0ubuntu0.1+erhai8`, kernel `7.4.0-rc2-erhai-daily-261231+`, `erhai-cabc-drr` + Rust `org.erhai.refreshrate`; `+erhai7` backed up under `/var/backups/kwin-erhai7-6.6.7/`):
+    - Live Firefox Google Gemini WebApp streaming/spinner: `hasDominantVideo=false`, `dominantSurfaceId=0`, `reason=CONTENT_ACTIVE`/`HOLD` at `119996 mHz`, `erhai-cabc-drr` stays `state=UI` / `sysfs_cabc_mode=ui` (`0` false `video` switches, `helper_errors=0`).
+    - Real `24p` non-overlay SW video (`mpv --vo=gpu --hwdec=no`, `dominantIsOverlay=false`): `currentMHz=48068`, `dominantRateHz=24.035`, `validRatio=1`, `hasDominantVideo=true`, `reason=VIDEO_MATCH`, `erhai-cabc-drr` `state=VIDEO` / `sysfs_cabc_mode=video`.
+    - Post-video return from `48068 mHz` to live Firefox Gemini WebApp: `unprobedNonExplicit` one-shot `PROBE_BOOST` fired (`probeBoostCount: 0 -> 1`, `48068 -> 119996 mHz`), `dominantSurfaceId` cleared immediately to `0` (`hasDominantVideo=false`), and `erhai-cabc-drr` transitioned cleanly `VIDEO_HOLD` -> `UI` (`sysfs_cabc_mode=ui`) after 5 s hold.
+    - Fullscreen static idle: `29999 mHz`, `reason=IDLE`, `timerActive=false`, `wakeups` delta `= 0` and `cabc_switches` delta `= 0` over 6 s; `dmesg` `0` new display/audio errors; PipeWire `erhai-speaker-rotation-input=1.00`.
