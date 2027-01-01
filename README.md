@@ -30,6 +30,11 @@ Minimal KWin `6.6.7` quilt patch series for OnePlus Pad 2 Pro (`erhai` / SM8750,
    - Strictly deduplicated per output via `LastEmittedScene` (`dpmsOn`, `sessionActive`, `reason`, `hasDominantVideo`, `powerProfile`) — zero per-frame traffic and zero wakeups in static `IDLE`.
    - Tracks `Session::activeChanged` (`sessionActive`) across VT switches, emits a clean `REMOVED` (`dpmsOn=false`, `hasDominantVideo=false`) signal on `removeOutput()` / `QObject::destroyed`, and adds `dpmsOn`, `sessionActive`, and `hasDominantVideo` to `drrStatus()` JSON for cold-start/reconnect sync.
 
+8. `patches/0010-drm-seamless-drr-stability-and-signal-rates.patch` (`src/backends/drm/drm_seamless_drr.{h,cpp}`):
+   - Eliminates spurious 120 Hz `ProbeBoost` / `dominantVideoId` hijack / `anyContentHold` deadlocks caused by transient or low-rate non-overlay subsurfaces (e.g. Firefox WebRender subtitle/OSD layers) via `hasVideoLikeNonExplicitCadence()` (`>=300 ms` active span, `>=5` contiguous samples, 4-interval span `<=450 ms` / `>=8.9 Hz`), `hadIdleGap` sample reset, `kActiveDominantFreshNs=450 ms`, cadence-weighted dominant scoring, and `dominantContentHold`/`auxContentHold` separation (preserving `30p -> 60p` zero-input autoplay and `48 <-> 50 Hz` guards).
+   - Adds committed `currentMHz` and `targetMHz` (`uint32_t` / D-Bus `u`, `0`/`0` on `REMOVED`) to `LastEmittedScene` and `drrStateChanged` `a{sv}` via `committedOutputRefreshMHz()`, and emits from `onSeamlessModeApplied()` so same-reason and post-cooldown transitions converge without atomic-commit-failure desync.
+   - Decouples `kDownshiftCooldownNs` (`2000 ms`, kept for video/non-IDLE downshifts) from `Reason::Idle` (`kIdleDownshiftCooldownNs=700 ms`) and tightens desktop hold/grace timers (`kInputMaxHoldNs=900 ms`, `kTypingHoldNs=900 ms`, `kActiveContentTimeoutNs=950 ms`, `kIdleGraceNs=1100 ms`).
+
 ## Runtime Configuration (`+erhai5` Production)
 
 ```ini
@@ -66,3 +71,9 @@ When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto
     - `uinput` typing (`TYPING`), pointer (`INPUT_MAX`), and idle return (`IDLE`) emitted exact discrete transitions (`hasDominantVideo=false`).
     - Firefox `23.976p` NV12 playback (`plane[70]`, `48068 mHz`) emitted `VIDEO_MATCH` + `hasDominantVideo=true`, held `hasDominantVideo=true` across UI hover (`INPUT_MAX`), and returned `IDLE` + `hasDominantVideo=false` on close (11 discrete transitions across ~16 s, zero per-frame spam).
     - `tuned-adm` `erhai-performance` -> `PROFILE_LOCK` (`powerProfile="performance"`, `119996 mHz`) -> `erhai-balanced` -> `IDLE` (`powerProfile="balanced"`, `29999 mHz`); DPMS off/on emitted `dpmsOn=false (DISABLED)` -> `dpmsOn=true`; `0` new `dmesg` display/audio errors and `0/0` `intf` underruns.
+- **DRR Video Stability, Signal Rates & Idle Debounce (`+erhai7`, `v6.6.7-erhai7`)**:
+  - Verified live on `pad-linux` (`kwin-wayland` `4:6.6.7-0ubuntu0.1+erhai7`, kernel `7.4.0-rc2-erhai-daily-261231+`, `erhai-cabc-drr` + Rust `org.erhai.refreshrate`):
+    - Firefox `24p` non-overlay video (`ov=False, dmg=0.7956`, 32 s continuous): `probeBoostCount` delta `= 0`, `sw_delta = 0`, rock-solid `48068 mHz` (`VIDEO_MATCH`), `0` `HOLD` deadlocks, `erhai-cabc-drr` `cabc_sw_delta = 0` / `helper_errors = 0`.
+    - Zero-input `30p -> 60p` autoplay: `29999 mHz (VIDEO_MATCH)` -> `PROBE_BOOST (119996 mHz)` -> `59998 mHz (VIDEO_MATCH)`.
+    - `drrStateChanged` emits `uint32` `currentMHz`/`targetMHz` (honest in-flight -> applied convergence in `~17–29 ms`); desktop `120 ms` nudge & `1200 ms` motion return cleanly to `29999 mHz IDLE` in **`920.5 ms` / `924.0 ms`**; static 15 s IDLE `timerActive=false`, `0` signals, `erhai-rr-core` `0` context switches, `erhai-cabc-drr` `0` wakeups.
+    - DPMS off->on recovery clean; `dmesg` `0` new display/audio errors; `intf:1/2` underrun `0/0`; PipeWire `erhai-speaker-rotation-input=1.00`.
