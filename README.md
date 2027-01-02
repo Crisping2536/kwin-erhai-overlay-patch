@@ -44,7 +44,11 @@ Minimal KWin `6.6.7` quilt patch series for OnePlus Pad 2 Pro (`erhai` / SM8750,
    - Makes vertical On-Screen Display (OSD) placement configurable in `Placement::placeOnScreenDisplay()` via `KWIN_OSD_Y_RATIO` (valid C-locale float in `(0.0, 1.0)`, invalid falls back to upstream `2/3`) and optional `KWIN_OSD_MIN_BOTTOM_MARGIN` (non-negative base-10 integer in logical px, default `24`, invalid/negative falls back to `24`).
    - Preserves verbatim upstream `2/3` behavior when unset/invalid or for non-OSD fallback notifications, guards invalid `area` and non-finite `size`, clamps `rawY` within `[area.top(), max(area.top(), floor(area.top() + area.height() - size.height() - minBottomMargin))]`, and returns pure `QPointF(x, y)` without touching window width/height — eliminating `osd-lower-position` KWin JS script `xdg_toplevel.configure` height-lock clipping on 2-line brightness OSDs.
 
-## Runtime Configuration (`+erhai9` Production)
+11. `patches/0013-xdgshell-osd-client-driven-configure-size.patch` (`src/xdgshellwindow.cpp`):
+    - Keeps `nextClientSize` at `QSizeF(0, 0)` (not default `QSizeF()`, whose `toSize()` is `(-1, -1)`) in `XdgToplevelWindow::sendRoleConfigure()` when `isOnScreenDisplay()` is true, so KWin sends `xdg_toplevel.configure(0, 0)` per the `xdg-shell` spec and lets `plasmashell` keep client-driven sizing while preserving `setPreferredBufferScale()`, `setPreferredBufferTransform()`, `setPreferredColorDescription()`, `sendConfigureBounds()`, and `m_nextStates`.
+    - Eliminates the upstream KWin 6.6.7 race where PowerDevil brightness changes update `Output::colorDescription()` -> `XdgToplevelWindow::doSetPreferredColorDescription()` -> `scheduleConfigure()`, sending a stale non-zero `configure(278, 40)` from an active single-line volume OSD and permanently locking the 2-line brightness OSD at `40.125` logical px with bottom clipping.
+
+## Runtime Configuration (`+erhai10` Production)
 
 ```ini
 # ~/.config/environment.d/96-kwin-overlay.conf
@@ -100,3 +104,9 @@ When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto
     - Single-line volume OSD first frame (`ADDED`): `x=497, y=716, w=277.875, h=40.125` on `PlacementArea 1272x856` (`85.99%` vertical center, zero jump).
     - Real PowerDevil 2-line brightness OSD (`"内置屏幕"` + bar + percentage): cleanly expanded to `x=497, y=706, w=277.875, h=60` (`85.98%` vertical center, bottom edge `766` with `90 px` clearance above panel); `spectacle` crops confirm crisp rendering with zero bottom clipping both on direct Volume→Brightness transition and post-hide re-show.
     - Rapid continuous 1-line↔2-line switching (`40.125` ↔ `60`, including post-hide re-show) showed zero height lock; PipeWire `erhai-speaker-rotation-input=1.00`; `dmesg` 0 new display/audio errors.
+- **OSD Client-Driven Configure Size Fix (`+erhai10`, `v6.6.7-erhai10`)**:
+  - Verified live on `pad-linux` (`kwin-wayland` `4:6.6.7-0ubuntu0.1+erhai10`, 0 new compiler warnings, independent adversarial review `ACCEPT`; `+erhai9` backed up under `/var/backups/kwin-erhai9-6.6.7/`):
+    - Exact reproducer (Volume OSD open `h=40.125, y=716` -> real PowerDevil `Decrease Screen Brightness` ~350 ms later while still open): immediately expanded to `h=60, y=706` (`+370 ms`) and held `h=60, y=706` with **0 shrinkage** through `+20 ms / +150 ms / +500 ms` until auto-hide (`+1808 ms`).
+    - Post-hide (>3 s) cold PowerDevil `Increase Screen Brightness`: first frame (`ADDED`) immediately `h=60, y=706`.
+    - Rapid continuous Volume ↔ real PowerDevil Brightness toggling: clean `40.125 (y=716)` ↔ `60 (y=706)` on every transition; all 3 `spectacle` crops confirm complete `"内置屏幕"` + progress bar + `70%`/`75%` rendering with zero bottom clipping.
+    - Regression: `KWIN_OSD_Y_RATIO=0.86` / `KWIN_OSD_MIN_BOTTOM_MARGIN=24` active, `osd-lower-position` not loaded, PipeWire `erhai-speaker-rotation-input=1.00`, `erhai-cabc-drr` `kwin_connected=1` / `helper_errors=0`, KWin DRR `totalSeamlessFailures=0`, `dmesg` 0 new display/audio errors.

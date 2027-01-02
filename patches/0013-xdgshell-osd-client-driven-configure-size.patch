@@ -1,0 +1,45 @@
+From: Crisping2536 <Crisping2536@proton.me>
+Date: Sat, 2 Jan 2027 04:20:00 +0000
+Subject: [PATCH] xdgshell: send zero configure size for client-driven OSD windows
+
+On-Screen Display (OSD) windows (PlasmaShellSurfaceInterface::Role::OnScreenDisplay)
+are non-resizable, content-driven surfaces whose dimensions dynamically expand
+and contract between single-line (e.g. volume, h ~= 40) and multi-line layouts
+(e.g. PowerDevil screen brightness with device label, h = 60).
+
+When KWin updates an output's brightness, Output::colorDescription() changes and
+triggers XdgToplevelWindow::doSetPreferredColorDescription() -> scheduleConfigure().
+Previously, XdgToplevelWindow::sendRoleConfigure() populated nextClientSize from
+the cached moveResizeGeometry().size() (e.g. 278x40 from an active volume OSD)
+and sent a non-zero xdg_toplevel.configure(278, 40) to plasmashell. QtWayland
+treated that non-zero configure size as an explicit compositor resize, calling
+QWindow::resize(278, 40) and overriding Osd.qml's implicitHeight binding, locking
+the 2-line brightness OSD at 40 logical pixels and clipping its bottom controls.
+
+Per the xdg-shell specification, sending width = 0, height = 0 in
+xdg_toplevel.configure lets the client decide its own window dimensions. For
+isOnScreenDisplay() windows, keep nextClientSize at QSizeF(0, 0) (not default
+QSizeF() which converts to (-1, -1)) so sendConfigure() emits (0, 0) while
+preserving setPreferredBufferScale(), setPreferredBufferTransform(),
+setPreferredColorDescription(), sendConfigureBounds(), and m_nextStates.
+
+--- a/src/xdgshellwindow.cpp
++++ b/src/xdgshellwindow.cpp
+@@ -806,10 +806,13 @@ XdgSurfaceConfigure *XdgToplevelWindow::sendRoleConfigure()
+         framePadding.setHeight(borders.top() + borders.bottom());
+     }
+ 
+-    QSizeF nextClientSize = snapToPixels(moveResizeGeometry().size(), nextTargetScale());
+-    if (!nextClientSize.isEmpty()) {
+-        nextClientSize.setWidth(std::max(1.0, nextClientSize.width() - framePadding.width()));
+-        nextClientSize.setHeight(std::max(1.0, nextClientSize.height() - framePadding.height()));
++    QSizeF nextClientSize(0, 0);
++    if (!isOnScreenDisplay()) {
++        nextClientSize = snapToPixels(moveResizeGeometry().size(), nextTargetScale());
++        if (!nextClientSize.isEmpty()) {
++            nextClientSize.setWidth(std::max(1.0, nextClientSize.width() - framePadding.width()));
++            nextClientSize.setHeight(std::max(1.0, nextClientSize.height() - framePadding.height()));
++        }
+     }
+ 
+     if (nextClientSize.isEmpty()) {
