@@ -40,12 +40,18 @@ Minimal KWin `6.6.7` quilt patch series for OnePlus Pad 2 Pro (`erhai` / SM8750,
    - Adds `Reason::ContentActive` (`"CONTENT_ACTIVE"`, appended after `Idle`) for non-dominant active surfaces, caps non-explicit (non-overlay, non-`ContentType::Video`) dominant video cadence at `<= 65.0 Hz` via the 2.0 s `computeCleanSpan` `rateHz`/`medianRateHz` (fail-closed, zero 60p 4-interval jitter flapping), and runs a one-shot max-rate `ProbeBoost` (`probedAtMaxRate`) before promoting non-explicit surfaces seen while `runningBelowDesired` (preventing 60/30 Hz vsync-paced browser WebApp streaming from misclassifying as video).
    - Gates `anyDeferDownshift` on `isDominantVideo` and decouples `hasConfidentVideo` from `bestReason` via `dominantVideoVoted` so higher-rate `CONTENT_ACTIVE` or `TYPING` votes cannot let auxiliary layers hijack `HOLD`.
 
-## Runtime Configuration (`+erhai5` Production)
+10. `patches/0012-placement-configurable-osd-y-ratio.patch` (`src/placement.cpp`):
+   - Makes vertical On-Screen Display (OSD) placement configurable in `Placement::placeOnScreenDisplay()` via `KWIN_OSD_Y_RATIO` (valid C-locale float in `(0.0, 1.0)`, invalid falls back to upstream `2/3`) and optional `KWIN_OSD_MIN_BOTTOM_MARGIN` (non-negative base-10 integer in logical px, default `24`, invalid/negative falls back to `24`).
+   - Preserves verbatim upstream `2/3` behavior when unset/invalid or for non-OSD fallback notifications, guards invalid `area` and non-finite `size`, clamps `rawY` within `[area.top(), max(area.top(), floor(area.top() + area.height() - size.height() - minBottomMargin))]`, and returns pure `QPointF(x, y)` without touching window width/height — eliminating `osd-lower-position` KWin JS script `xdg_toplevel.configure` height-lock clipping on 2-line brightness OSDs.
+
+## Runtime Configuration (`+erhai9` Production)
 
 ```ini
 # ~/.config/environment.d/96-kwin-overlay.conf
 KWIN_DRM_ALLOW_SDR_BT1886_OVERLAY=1
 KWIN_DRM_SEAMLESS_DRR=1
+KWIN_OSD_Y_RATIO=0.86
+KWIN_OSD_MIN_BOTTOM_MARGIN=24
 ```
 
 When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto-dfps.conf` so `erhai-auto-dfps` disables Wayland `kde_output_management_v2` mode switching and retains only XN242 hardware CABC (`ui` / `video` / `off`) linkage.
@@ -88,3 +94,9 @@ When `KWIN_DRM_SEAMLESS_DRR=1` is enabled, set `cabc_only=1` in `/etc/erhai-auto
     - Real `24p` non-overlay SW video (`mpv --vo=gpu --hwdec=no`, `dominantIsOverlay=false`): `currentMHz=48068`, `dominantRateHz=24.035`, `validRatio=1`, `hasDominantVideo=true`, `reason=VIDEO_MATCH`, `erhai-cabc-drr` `state=VIDEO` / `sysfs_cabc_mode=video`.
     - Post-video return from `48068 mHz` to live Firefox Gemini WebApp: `unprobedNonExplicit` one-shot `PROBE_BOOST` fired (`probeBoostCount: 0 -> 1`, `48068 -> 119996 mHz`), `dominantSurfaceId` cleared immediately to `0` (`hasDominantVideo=false`), and `erhai-cabc-drr` transitioned cleanly `VIDEO_HOLD` -> `UI` (`sysfs_cabc_mode=ui`) after 5 s hold.
     - Fullscreen static idle: `29999 mHz`, `reason=IDLE`, `timerActive=false`, `wakeups` delta `= 0` and `cabc_switches` delta `= 0` over 6 s; `dmesg` `0` new display/audio errors; PipeWire `erhai-speaker-rotation-input=1.00`.
+- **Native OSD Vertical Placement (`+erhai9`, `v6.6.7-erhai9`)**:
+  - Verified live on `pad-linux` (`kwin-wayland` `4:6.6.7-0ubuntu0.1+erhai9`, 0 new compiler warnings, 2-round independent adversarial review `ACCEPT`; `+erhai8` backed up under `/var/backups/kwin-erhai8-6.6.7/`):
+    - `osd-lower-position` KWin JS script disabled (`isScriptLoaded("osd-lower-position") == false`); `kwin_wayland` env confirmed `KWIN_OSD_Y_RATIO=0.86`, `KWIN_OSD_MIN_BOTTOM_MARGIN=24`.
+    - Single-line volume OSD first frame (`ADDED`): `x=497, y=716, w=277.875, h=40.125` on `PlacementArea 1272x856` (`85.99%` vertical center, zero jump).
+    - Real PowerDevil 2-line brightness OSD (`"内置屏幕"` + bar + percentage): cleanly expanded to `x=497, y=706, w=277.875, h=60` (`85.98%` vertical center, bottom edge `766` with `90 px` clearance above panel); `spectacle` crops confirm crisp rendering with zero bottom clipping both on direct Volume→Brightness transition and post-hide re-show.
+    - Rapid continuous 1-line↔2-line switching (`40.125` ↔ `60`, including post-hide re-show) showed zero height lock; PipeWire `erhai-speaker-rotation-input=1.00`; `dmesg` 0 new display/audio errors.
